@@ -415,32 +415,85 @@ class VisionClient:
         self.last = 0.0
         threading.Thread(target=self._idle_loop, daemon=True).start()
 
+    @staticmethod
+    def _reap(proc):
+        if proc is None:
+            return
+        for pipe in (getattr(proc, "stdin", None), getattr(proc, "stdout", None)):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+        try:
+            proc.wait(timeout=2.0)
+            return
+        except Exception:
+            pass
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:
+            pass
+
+    def _check_idle(self):
+        with self.lock:
+            if self.proc is None:
+                return
+            if self.proc.poll() is not None:
+                proc, self.proc = self.proc, None
+                self._reap(proc)
+            elif time.monotonic() - self.last > self.idle_s:
+                proc = self.proc
+                try:
+                    self._req({"cmd": "stop"}, 5)
+                except Exception:
+                    pass
+                if self.proc is proc:
+                    self.proc = None
+                    self._reap(proc)
+
     def _idle_loop(self):
         while True:
             time.sleep(5)
-            with self.lock:
-                if self.proc and self.proc.poll() is None and time.monotonic() - self.last > self.idle_s:
-                    self._req({"cmd": "stop"}, 5)
-                    self.proc.stdin.close()
-                    self.proc = None
+            self._check_idle()
 
     def _req(self, obj, timeout):
-        self.proc.stdin.write((json.dumps(obj) + "\n").encode())
-        self.proc.stdin.flush()
+        proc = self.proc
+        try:
+            proc.stdin.write((json.dumps(obj) + "\n").encode())
+            proc.stdin.flush()
+        except Exception:
+            self.proc = None
+            self._reap(proc)
+            raise TurnError("vision helper exited")
         out = {}
         done = threading.Event()
 
         def rd():
-            line = self.proc.stdout.readline()
-            if line:
-                out.update(json.loads(line))
-            done.set()
+            try:
+                line = proc.stdout.readline()
+                if line:
+                    out.update(json.loads(line))
+            except Exception:
+                pass
+            finally:
+                done.set()
         threading.Thread(target=rd, daemon=True).start()
         if not done.wait(timeout):
-            self.proc.kill()
             self.proc = None
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            self._reap(proc)
             raise TurnError(f"vision helper timed out on {obj.get('cmd')}")
         if not out:
+            self.proc = None
+            self._reap(proc)
             raise TurnError("vision helper exited")
         return out
 
@@ -454,18 +507,22 @@ class VisionClient:
     start_wait_s = 3.0
 
     def _kill(self):
-        if self.proc is not None:
+        proc, self.proc = self.proc, None
+        if proc is not None:
             try:
-                self.proc.kill()
+                proc.kill()
             except Exception:
                 pass
-            self.proc = None
+            self._reap(proc)
 
     def _ensure_frames(self):
         deadline = time.monotonic() + self.start_retry_s
         reason = "vision helper failed to start"
         while True:
             if self.proc is None or self.proc.poll() is not None:
+                if self.proc is not None:
+                    proc, self.proc = self.proc, None
+                    self._reap(proc)
                 self.proc = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
             try:
                 r = self._req({"cmd": "start", "url": self.url, "lens": self.lens,

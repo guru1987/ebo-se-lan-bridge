@@ -1056,12 +1056,26 @@ _last_dock_prewake = None
 
 
 _last_dock_final = None
+_last_dock_refused = None
+
+
+def _dock_final_prewake_blocked(prewake) -> bool:
+    """True if prewake returned a fresh reading showing view blocked or <= 0.01 m ahead."""
+    if not isinstance(prewake, dict):
+        return False
+    if prewake.get("reading") is False:
+        return False
+    if prewake.get("view_blocked") or prewake.get("free_ahead_kind") == "blocked":
+        return True
+    free = prewake.get("free_ahead_m")
+    return isinstance(free, (int, float)) and not isinstance(free, bool) and float(free) <= 0.01
 
 
 def do_action(name: str, final_approach=None) -> bool:
-    global _last_dock_prewake, _last_dock_final
+    global _last_dock_prewake, _last_dock_final, _last_dock_refused
     if name == "dock":
         _last_dock_prewake = None
+        _last_dock_refused = None
         final, final_why = dock_final_approach(final_approach)
         _last_dock_final = {"final_approach": final, "why": final_why}
         if guard is not None and DOCK_PREWAKE_S > 0:
@@ -1069,6 +1083,13 @@ def do_action(name: str, final_approach=None) -> bool:
                 _last_dock_prewake = guard.wait_reading(DOCK_PREWAKE_S)
             except Exception as e:   # never block docking on the pre-wake
                 _last_dock_prewake = {"error": type(e).__name__}
+        # Bug #2: final_approach skips pre_check(); refuse immediately if prewake saw a fresh
+        # blocked / <=0.01 m reading instead of launching an unguarded firmware dock weave.
+        if final and _dock_final_prewake_blocked(_last_dock_prewake):
+            reason = "final_approach refused: view blocked / 0.0m ahead"
+            _last_dock_refused = {"reason": reason, "prewake": _last_dock_prewake}
+            print(f"[dock] REFUSED {json.dumps(_last_dock_refused)}", flush=True)
+            return False
         # pre-dock check: already blocked before the routine starts (wide free < stop distance)?
         # Then sidestep first (same recovery as after a STOP, counts as an attempt) instead of
         # letting the firmware drive straight into it.
@@ -1145,10 +1166,12 @@ def progressive_stop_free_m(base_stop_m: float, ly: float | None = None) -> floa
     return round(max(STOP_FREE_MIN, min(STOP_FREE_MAX, scaled)), 3)
 
 
-def stall_delta_threshold_a(ly: float) -> float:
+def stall_delta_threshold_a(ly: float, rx: float = 0.0) -> float:
     """Empirical Phase 2/4A motor stall current delta above pre-move idle baseline (cancels IR +290 mA).
-    Free rolling stays <= +0.224 A across ly=0.35..1.00; stalls hit +0.33 A (0.55) to +0.52 A (1.00)."""
-    return round(max(0.28, 0.16 + 0.24 * abs(float(ly))), 3)
+    Uses effective outer-tread effort eff = min(1.0, |ly| + 0.5*|rx|) so curved arcs don't false-trip.
+    Free rolling stays <= +0.224 A straight; stalls hit +0.33 A (0.55) to +0.52 A (1.00)."""
+    eff = min(1.0, abs(float(ly)) + 0.5 * abs(float(rx)))
+    return round(max(0.28, 0.16 + 0.24 * eff), 3)
 
 
 def _live_battery_sample():
@@ -1231,6 +1254,8 @@ class DepthGuard:
         age = time.time() - float(rd.get("frame_t") or 0)
         info.update(free_ahead_m=free, free_ahead_kind=rd.get("free_ahead_kind"), depth_age_s=round(age, 2),
                     floor=rd.get("floor_source"))
+        if rd.get("view_blocked"):
+            info["view_blocked"] = True
         if age > GUARD_STALE_S:
             info["reason"] = f"depth stale ({age:.2f} s old)"
             info["no_fresh_reading"] = True
@@ -1394,14 +1419,17 @@ class DepthGuard:
                         self.wake()
                 else:
                     got = info
-                    if info.get("free_ahead_m") is not None:
+                    if (info.get("free_ahead_m") is not None or info.get("view_blocked")
+                            or info.get("free_ahead_kind") == "blocked"):
                         break
             if now - t0 >= max_s:
                 break
             time.sleep(0.02)
         out = {"waited_s": round(time.monotonic() - t0, 2), "woke": woke, "reading": got is not None,
                "scaled": bool(got and got.get("free_ahead_m") is not None),
-               "free_ahead_m": got.get("free_ahead_m") if got else None}
+               "free_ahead_m": got.get("free_ahead_m") if got else None,
+               "free_ahead_kind": got.get("free_ahead_kind") if got else None,
+               "view_blocked": bool(got and (got.get("view_blocked") or got.get("free_ahead_kind") == "blocked"))}
         print(f"[dock] prewake {json.dumps(out)}", flush=True)
         return out
 
@@ -1468,15 +1496,20 @@ def _do_move_core(ly: float, rx: float, duration: float = 0.4):
     stop0 = _stop_count   # F54 #10: global /stop aborts any active move on the next 20 ms frame
     n = motor_frame_count(duration)
 
-    # Capture pre-move baseline battery current for ΔI(ly) electrical stall guard (cancels IR LEDs +290 mA)
-    stall_base_i = None
-    stall_thr_a = stall_delta_threshold_a(ly) if (STALL_GUARD_ENABLED and abs(ly) >= STALL_MIN_LY) else None
-    if stall_thr_a is not None:
+    # ΔI(ly, rx) electrical stall guard: threshold accounts for curved-arc outer tread effort,
+    # and baseline is sampled right before sending motor commands (AFTER guard.wait_ready() so
+    # waking IR LEDs +0.29 A and eyes never corrupt stall_base_i).
+    stall_thr_a = stall_delta_threshold_a(ly, rx) if (STALL_GUARD_ENABLED and abs(ly) >= STALL_MIN_LY) else None
+
+    def _sample_stall_baseline():
+        if stall_thr_a is None:
+            return None
         bs0 = _live_battery_sample()
         if bs0 is not None and bs0[2] == 0 and (time.time() - bs0[1]) <= 3.5:
-            stall_base_i = abs(bs0[0])
+            return abs(bs0[0])
+        return None
 
-    def _check_electrical_stall(t_wall_start: float, elapsed_s: float):
+    def _check_electrical_stall(stall_base_i, t_wall_start: float, elapsed_s: float):
         if stall_base_i is None or stall_thr_a is None or elapsed_s < STALL_WARMUP_S:
             return None
         bs = _live_battery_sample()
@@ -1489,12 +1522,13 @@ def _do_move_core(ly: float, rx: float, duration: float = 0.4):
                 "moved_s": round(elapsed_s, 2),
                 "current_a": round(bs[0], 3), "baseline_current_a": round(-stall_base_i, 3),
                 "delta_current_a": round(delta_i, 3), "stall_threshold_a": stall_thr_a,
-                "reason": f"electrical stall: ΔI +{delta_i:.2f} A >= {stall_thr_a:.2f} A at ly={ly:+.2f}",
+                "reason": f"electrical stall: ΔI +{delta_i:.2f} A >= {stall_thr_a:.2f} A at ly={ly:+.2f} rx={rx:+.2f}",
             }
         return None
 
     if guard is None or ly <= 0:
         w = warmup_if_idle()
+        stall_base_i = _sample_stall_baseline()
         t0 = time.monotonic()
         t0_wall = time.time()
         aborted = False
@@ -1503,7 +1537,7 @@ def _do_move_core(ly: float, rx: float, duration: float = 0.4):
             if _stop_count != stop0:
                 aborted = True
                 break
-            stalled = _check_electrical_stall(t0_wall, time.monotonic() - t0)
+            stalled = _check_electrical_stall(stall_base_i, t0_wall, time.monotonic() - t0)
             if stalled is not None:
                 break
             send_motor(ly=ly, rx=rx)
@@ -1547,6 +1581,7 @@ def _do_move_core(ly: float, rx: float, duration: float = 0.4):
             guard.trip = None
             guard.forward_until = time.monotonic() + duration + 0.3
         start_info = info
+        stall_base_i = _sample_stall_baseline()
         t0 = time.monotonic()
         t0_wall = time.time()
         tripped = None
@@ -1556,7 +1591,7 @@ def _do_move_core(ly: float, rx: float, duration: float = 0.4):
             if _stop_count != stop0:
                 aborted = True
                 break
-            stalled = _check_electrical_stall(t0_wall, time.monotonic() - t0)
+            stalled = _check_electrical_stall(stall_base_i, t0_wall, time.monotonic() - t0)
             if stalled is not None:
                 break
             with guard.lock:
@@ -1637,9 +1672,11 @@ def do_undock(client: str = "-"):
 DOCKWATCH_ON = os.environ.get("EBO_DOCKWATCH", "1").strip().lower() not in ("0", "false", "off", "no")
 DOCKWATCH_URL = os.environ.get("EBO_DOCKWATCH_URL", "").strip()
 DOCKWATCH_TIMEOUT_S = float(os.environ.get("EBO_DOCKWATCH_TIMEOUT_S", "120"))
+DOCKWATCH_FINAL_TIMEOUT_S = float(os.environ.get("EBO_DOCKWATCH_FINAL_TIMEOUT_S", "45"))
 DOCKWATCH_STOP_M = float(os.environ.get("EBO_DOCKWATCH_STOP_M", "0.25"))
 DOCKWATCH_POLL_S = float(os.environ.get("EBO_DOCKWATCH_POLL_S", "0.1"))
 DOCKWATCH_SHRINK_N = max(2, int(os.environ.get("EBO_DOCKWATCH_SHRINK_N", "3")))
+DOCKWATCH_STUCK_N = max(1, int(os.environ.get("EBO_DOCKWATCH_STUCK_N", "15")))
 DOCKWATCH_MIN_SHRINK_M = float(os.environ.get("EBO_DOCKWATCH_MIN_SHRINK_M", "0.02"))
 DOCKWATCH_MAX_STEP_M = float(os.environ.get("EBO_DOCKWATCH_MAX_STEP_M", "0.15"))
 DOCKWATCH_STALE_S = float(os.environ.get("EBO_DOCKWATCH_STALE_S", "1.0"))
@@ -1670,8 +1707,10 @@ DOCKWATCH_SIDE_LAT_MIN_M = float(os.environ.get("EBO_DOCKWATCH_SIDE_LAT_MIN_M", 
 
 
 def dockwatch_config():
-    return {"timeout_s": DOCKWATCH_TIMEOUT_S, "stop_m": DOCKWATCH_STOP_M, "poll_s": DOCKWATCH_POLL_S,
-            "shrink_n": DOCKWATCH_SHRINK_N, "min_shrink_m": DOCKWATCH_MIN_SHRINK_M,
+    return {"timeout_s": DOCKWATCH_TIMEOUT_S, "final_timeout_s": DOCKWATCH_FINAL_TIMEOUT_S,
+            "stop_m": DOCKWATCH_STOP_M, "poll_s": DOCKWATCH_POLL_S,
+            "shrink_n": DOCKWATCH_SHRINK_N, "stuck_n": DOCKWATCH_STUCK_N,
+            "min_shrink_m": DOCKWATCH_MIN_SHRINK_M,
             "max_step_m": DOCKWATCH_MAX_STEP_M, "stale_s": DOCKWATCH_STALE_S,
             "confirm_s": DOCKWATCH_CONFIRM_S,
             "recover": {"enabled": DOCKWATCH_RECOVER, "max": DOCKWATCH_RECOVER_MAX, "turn_rx": DOCKWATCH_TURN_RX,
@@ -1755,6 +1794,8 @@ class DockWatch:
 
     def start(self, client="-", prewake=None, stop_m=None, final_approach=False):
         stop_m = DOCKWATCH_STOP_M if stop_m is None else float(stop_m)
+        final = bool(final_approach)
+        timeout_s = min(DOCKWATCH_TIMEOUT_S, DOCKWATCH_FINAL_TIMEOUT_S) if final else DOCKWATCH_TIMEOUT_S
         with self.lock:
             self.watch_id += 1
             wid = self.watch_id
@@ -1762,12 +1803,12 @@ class DockWatch:
             self.current = {"watch_id": wid, "started": time.time(), "client": client, "readings": 0,
                             "blind": 0, "unscaled": 0, "last_free_m": None, "corridor": None, "history": [],
                             "stopped": False, "prewake": prewake, "attempt": attempt, "stop_m": stop_m,
-                            "final_approach": bool(final_approach)}
-        print(f"[dockwatch] watching dock routine #{wid} final_approach={bool(final_approach)} stop_m={stop_m} "
-              f"{json.dumps(dockwatch_config())}", flush=True)
+                            "timeout_s": timeout_s, "final_approach": final}
+        print(f"[dockwatch] watching dock routine #{wid} final_approach={final} stop_m={stop_m} "
+              f"timeout_s={timeout_s} {json.dumps(dockwatch_config())}", flush=True)
         threading.Thread(target=self._run, args=(wid,), name="dockwatch", daemon=True).start()
-        return {"watching": True, "watch_id": wid, "stop_m": stop_m, "timeout_s": DOCKWATCH_TIMEOUT_S,
-                "final_approach": bool(final_approach)}
+        return {"watching": True, "watch_id": wid, "stop_m": stop_m, "timeout_s": timeout_s,
+                "final_approach": final}
 
     def cancel(self):
         """F54 #10: cancel any active dockwatch / recovery when POST /stop is called."""
@@ -1975,17 +2016,20 @@ class DockWatch:
 
     def _run(self, wid):
         with self.lock:
-            stop_m = float((self.current or {}).get("stop_m") or DOCKWATCH_STOP_M) if self.watch_id == wid \
-                else DOCKWATCH_STOP_M
+            cur0 = self.current if self.watch_id == wid else None
+            stop_m = float(cur0["stop_m"]) if (cur0 and cur0.get("stop_m") is not None) else DOCKWATCH_STOP_M
+            timeout_s = float(cur0["timeout_s"]) if (cur0 and cur0.get("timeout_s") is not None) else DOCKWATCH_TIMEOUT_S
         t0 = time.monotonic()
         values, last_seq, last_wake = [], None, -1e9
         stop_at = stop_free = None   # monotonic time / distance of the STOP
         blind_since = None           # F54 #2: fail-closed if depth stays blind >= DOCKWATCH_MAX_BLIND_S
+        stuck_n = 0                  # Bug #2: consecutive stuck-close / blocked polls while not docked
         while True:
             if self.watch_id != wid:
                 return   # superseded by a newer dock action or /stop
             now = time.monotonic()
             if bridge.charge == 1:
+                stuck_n = 0
                 ev = {"kind": "docked", "message": "docked (charging)"}
                 if stop_at is not None:
                     ev = {**self.last_event_stop, "kind": "stopped", "charging_after_stop": True}
@@ -2001,9 +2045,9 @@ class DockWatch:
                     self._add_notice(msg)
                     return self._end(wid, {**ev, "kind": "failed", "message": msg, "attempt": attempt})
                 return self._recover(wid, ev, attempt)
-            if now - t0 >= DOCKWATCH_TIMEOUT_S:
+            if now - t0 >= timeout_s:
                 return self._end(wid, {"kind": "timeout",
-                                       "message": f"dock watch ended after {DOCKWATCH_TIMEOUT_S:.0f} s without charging"})
+                                       "message": f"dock watch ended after {timeout_s:.0f} s without charging"})
             try:
                 rd = self.fetch()
             except Exception:
@@ -2016,6 +2060,7 @@ class DockWatch:
                         if self.current:
                             self.current["blind"] += 1
                     values = []
+                    stuck_n = 0
                     if guard is not None and now - last_wake >= DOCKWATCH_WAKE_EVERY_S:
                         last_wake = now
                         guard.wake()
@@ -2039,27 +2084,49 @@ class DockWatch:
                     corridor = f"wide +/-{rd['wide_half_width_m']:.2f} m"
             else:
                 free, kind, corridor = rd.get("free_ahead_m"), rd.get("free_ahead_kind"), "narrow (no wide corridor)"
-            if free is None or kind == "blocked":
+            blocked = (kind == "blocked" or rd.get("free_ahead_kind") == "blocked"
+                       or bool(rd.get("view_blocked")))
+            if free is None or blocked:
                 values = []   # unknown or blocked view: no trend
             else:
                 values = (values + [float(free)])[-max(DOCKWATCH_SHRINK_N, 2):]
+            if bridge.charge == 1:
+                stuck_n = 0
+            elif blocked or (free is not None and float(free) <= stop_m):
+                stuck_n += 1
+            else:
+                stuck_n = 0
             with self.lock:
                 if self.current and self.watch_id == wid:
                     self.current.update(readings=self.current["readings"] + 1, last_free_m=free,
                                         last_kind=kind, corridor=corridor, history=list(values),
+                                        stuck_polls=stuck_n,
                                         unscaled=self.current.get("unscaled", 0) + (free is None))
-            if free is None or kind == "blocked":
+            if free is None and not blocked:
                 time.sleep(DOCKWATCH_POLL_S)
                 continue
             if stop_at is None:
-                if free < stop_m and dock_approaching(values):
+                approaching_stop = (not blocked and free is not None
+                                    and float(free) < stop_m and dock_approaching(values))
+                stuck_stop = (bridge.charge != 1 and stuck_n >= DOCKWATCH_STUCK_N)
+                if approaching_stop or stuck_stop:
                     self._stop_robot()
-                    stop_at, stop_free = time.monotonic(), free
-                    msg = f"docking stopped: obstacle {free:.2f} m ahead"
-                    ev = {"kind": "stopped", "message": msg, "free_m": free, "corridor": corridor,
+                    eff_free = 0.0 if free is None else float(free)
+                    stop_at, stop_free = time.monotonic(), eff_free
+                    if approaching_stop:
+                        msg = f"docking stopped: obstacle {eff_free:.2f} m ahead"
+                    elif blocked:
+                        msg = f"docking stopped: view blocked ({stuck_n} polls)"
+                    else:
+                        msg = f"docking stopped: stuck at obstacle {eff_free:.2f} m ahead ({stuck_n} polls)"
+                    ev = {"kind": "stopped", "message": msg, "free_m": eff_free, "corridor": corridor,
                           "history": list(values), "stop_m": stop_m,
                           "elapsed_s": round(now - t0, 1), "resends": 0, "sectors": rd.get("sectors"),
                           "wide_lateral_m": rd.get("free_ahead_wide_lateral_m")}
+                    if stuck_stop and not approaching_stop:
+                        ev["stuck_polls"] = stuck_n
+                        if blocked:
+                            ev["view_blocked"] = True
                     self.last_event_stop = ev
                     with self.lock:
                         if self.watch_id == wid:
@@ -2069,12 +2136,13 @@ class DockWatch:
                             if self.current:
                                 self.current["stopped"] = True
                     print(f"[dockwatch] STOP {json.dumps(ev)}", flush=True)
-            elif free <= stop_free - DOCKWATCH_MIN_SHRINK_M and dock_approaching(values):
+            elif (not blocked and free is not None and stop_free is not None
+                  and float(free) <= stop_free - DOCKWATCH_MIN_SHRINK_M and dock_approaching(values)):
                 # still closing after the STOP: the firmware routine may ignore motor-zero frames
                 self._stop_robot()
-                stop_free = free
+                stop_free = float(free)
                 self.last_event_stop = {**self.last_event_stop, "still_closing_after_stop": True,
-                                        "resends": self.last_event_stop["resends"] + 1, "min_free_m": free}
+                                        "resends": self.last_event_stop["resends"] + 1, "min_free_m": float(free)}
                 print(f"[dockwatch] still closing after STOP, stop re-sent {json.dumps(self.last_event_stop)}",
                       flush=True)
             time.sleep(DOCKWATCH_POLL_S)
@@ -2887,14 +2955,26 @@ def action(name: str, request: Request, force: int = 0, final_approach: Optional
         return with_dockwatch_notice(do_undock(client))
     if name == "dock":
         notice = dockwatch.take_notice() if dockwatch is not None else None   # an older STOP
-        do_action("dock", final_approach=None if final_approach is None else bool(final_approach))
+        ok = do_action("dock", final_approach=None if final_approach is None else bool(final_approach))
+        if not ok and _last_dock_refused is not None:
+            out = {"ok": False, "refused": True, "action": "dock",
+                   "reason": _last_dock_refused["reason"],
+                   "dockwatch": {"watching": False}}
+            if _last_dock_final is not None:
+                out["final_approach"] = _last_dock_final
+            if _last_dock_prewake is not None:
+                out["prewake"] = _last_dock_prewake
+            if notice:
+                out["dockwatch_notice"] = notice
+            return out
         out = {"ok": True, "action": "dock"}
         if _last_dock_final is not None:
             out["final_approach"] = _last_dock_final
         if dockwatch is not None:
             w = dockwatch.status()["watch"] or {}
             out["dockwatch"] = {"watching": True, "watch_id": w.get("watch_id"),
-                                "stop_m": w.get("stop_m", DOCKWATCH_STOP_M), "timeout_s": DOCKWATCH_TIMEOUT_S}
+                                "stop_m": w.get("stop_m", DOCKWATCH_STOP_M),
+                                "timeout_s": w.get("timeout_s", DOCKWATCH_TIMEOUT_S)}
             if w.get("pre_dock_blocked"):
                 out["dockwatch"]["pre_dock_blocked"] = True
         else:
