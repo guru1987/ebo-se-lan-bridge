@@ -212,6 +212,7 @@ PARAMETERS = {
     "security_patrol-enable": {"type": 11, "min": 0, "max": 1},
     "security_fixed-enable": {"type": 11, "min": 0, "max": 1},
     "security_fixed-notification": {"type": 11, "min": 0, "max": 1},
+    "security_fixed-notify": {"type": 11, "min": 0, "max": 1},
     "security_fixed-notify_interval": {"type": 6, "min": -1, "max": 3600},
     "security_fixed-range_point1_x": {"type": 6, "min": 0, "max": 100},
     "security_fixed-range_point1_y": {"type": 6, "min": 0, "max": 100},
@@ -324,28 +325,36 @@ class Bridge:
                 print(f"[power] idle video stop failed: {e}", flush=True)
 
     def touch_video(self, holder: str = None, ttl_s: float = 0.0):
+        lock = getattr(self, "_video_lease_lock", None)
+        if lock is None:
+            return
         now = time.monotonic()
-        with self._video_lease_lock:
+        with lock:
             self._video_last_use = now
             if holder and ttl_s > 0:
                 self._video_leases[holder] = now + min(300.0, float(ttl_s))
 
     def release_video_lease(self, holder: str):
-        with self._video_lease_lock:
+        lock = getattr(self, "_video_lease_lock", None)
+        if lock is None:
+            return
+        with lock:
             self._video_leases.pop(holder, None)
 
     def _ps_state_path(self):
         return os.path.join(EBO_DIR, "power_save_saved.json")
 
     def _enter_video_power_save(self):
-        if self._idle_power_save or not self.connected or self.paused:
+        if getattr(self, "_idle_power_save", False) or not getattr(self, "connected", False) or getattr(self, "paused", False):
+            return
+        if not hasattr(self, "parameters"):
             return
         ir_off = os.environ.get("EBO_IDLE_IR_OFF", "1") != "0"
         eyes_off = os.environ.get("EBO_IDLE_EYES_OFF", "1") != "0"
         saved = {}
         if ir_off:
             cur_nv = self.parameters.get("video-night_vision", 0.0)
-            if self._saved_night_vision is None:
+            if getattr(self, "_saved_night_vision", None) is None:
                 self._saved_night_vision = float(cur_nv)
             saved["video-night_vision"] = self._saved_night_vision
             if abs(float(cur_nv) - 1.0) > 0.01:
@@ -356,7 +365,7 @@ class Bridge:
                     pass
         if eyes_off:
             cur_eyes = self.parameters.get("display-enable", 1.0)
-            if self._saved_eyes is None:
+            if getattr(self, "_saved_eyes", None) is None:
                 self._saved_eyes = float(cur_eyes)
             saved["display-enable"] = self._saved_eyes
             if abs(float(cur_eyes) - 0.0) > 0.01:
@@ -392,21 +401,22 @@ class Bridge:
             print(f"[power] leftover power-save restore failed: {e}", flush=True)
 
     def _exit_video_power_save(self):
-        if not self._idle_power_save:
+        if not getattr(self, "_idle_power_save", False):
             return
         self._idle_power_save = False
-        if not self.connected or self.paused:
+        proc = getattr(self, "proc", None)
+        if not getattr(self, "connected", False) or getattr(self, "paused", False) or not proc or proc.poll() is not None:
             self._saved_night_vision = None
             self._saved_eyes = None
             return
-        if self._saved_night_vision is not None:
+        if getattr(self, "_saved_night_vision", None) is not None:
             try:
                 self.send_rdt(MAVLINK.param_set("video", "night_vision", self._saved_night_vision,
                                                 PARAMETERS["video-night_vision"]["type"]))
             except Exception:
                 pass
             self._saved_night_vision = None
-        if self._saved_eyes is not None:
+        if getattr(self, "_saved_eyes", None) is not None:
             try:
                 self.send_rdt(MAVLINK.param_set("display", "enable", self._saved_eyes,
                                                 PARAMETERS["display-enable"]["type"]))
@@ -736,7 +746,7 @@ class Bridge:
                 value in (-1, 0) or (60 <= value <= 3600 and value % 60 == 0)):
             raise ValueError("notification interval must be -1, 0, or whole minutes up to 3600 seconds")
         before = self.parameter_meta.get(name, {}).get("updated", 0)
-        if self._idle_power_save:
+        if getattr(self, "_idle_power_save", False):
             if name == "video-night_vision":
                 self._saved_night_vision = value
             elif name == "display-enable":
@@ -798,6 +808,29 @@ class Bridge:
         if not ack or ack.get("result") != 0:
             raise TimeoutError("robot did not acknowledge do-not-disturb task")
         return {"auto_return": enabled, "do_not_disturb": requested.as_dict(), "ack": ack}
+
+    def discover_parameters(self, timeout: float = 0.35):
+        """Read-only MAVLink PARAM_REQUEST_READ (226) probe over the known ROLA APK parameter dictionary."""
+        if not self.connected or self.paused:
+            raise RuntimeError("bridge is not connected")
+        candidates = list(PARAMETERS.keys()) + [
+            "camera-sleep", "recharge-mode", "drive-mode", "time-timezone",
+            "security_fixed-notify", "system-language", "system-region_codes",
+            "wifi_roam-enable", "video_encryption-enable", "movement_record-switch",
+            "bullet_screen-enable", "pet_button_notify-mode",
+            "pet_button_notify-period_start", "pet_button_notify-period_end",
+            "pet_button_notify-interval",
+        ]
+        found, missing = {}, []
+        for name in dict.fromkeys(candidates):
+            group, key = name.split("-", 1)
+            val = self.read_parameter(group, key, timeout=timeout)
+            meta = self.parameter_meta.get(name) or {}
+            if val is not None:
+                found[name] = {"value": val, "type": meta.get("type"), "in_allowlist": name in PARAMETERS}
+            else:
+                missing.append(name)
+        return {"count_found": len(found), "found": found, "no_response": missing}
 
     def refresh_parameters(self, names=None, timeout: float = 0.5):
         """Read supported settings without changing robot state."""
@@ -2022,7 +2055,7 @@ def info():
         "paused": bridge.paused if bridge else False,
         "awake": bridge.is_awake() if bridge else False,
         "sleeping": bool(bridge and bridge.parameters.get("power-sleep") == 1.0),
-        "video_power_save": bool(bridge and bridge._idle_power_save),
+        "video_power_save": bool(bridge and getattr(bridge, "_idle_power_save", False)),
         "video_idle_s": float(os.environ.get("EBO_VIDEO_IDLE_S", "30")),
         "codec": bridge.codec_name if bridge else None,
         "frames_received": bridge.frame_count if bridge else 0,
@@ -2083,6 +2116,14 @@ class VideoQualityWrite(BaseModel):
 def parameters():
     return {"values": dict(bridge.parameters), "metadata": dict(bridge.parameter_meta),
             "supported": PARAMETERS}
+
+
+@app.get("/parameters/discover")
+def parameters_discover(timeout: float = 0.35):
+    try:
+        return bridge.discover_parameters(timeout=max(0.15, min(2.0, timeout)))
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=str(e))
 
 
 @app.get("/parameter/{group}/{key}")
@@ -2163,7 +2204,7 @@ def video(state: str):
     if state == "start" and not ready:
         raise HTTPException(status_code=504, detail="video enabled but no publishable frame arrived before timeout")
     return {"ok": True, "video_enabled": bridge.video_enabled,
-            "video_ready": bridge.video_ready(), "video_power_save": bridge._idle_power_save,
+            "video_ready": bridge.video_ready(), "video_power_save": getattr(bridge, "_idle_power_save", False),
             "audio_preserved": True, "talkback_preserved": True}
 
 
@@ -2810,8 +2851,6 @@ if __name__ == "__main__":
             print(f"[supervisor] MQTT -> {mqtt_host}", flush=True)
         except Exception as e:
             print("[supervisor] MQTT error:", e, flush=True)
-    try:
-        uvicorn.run(app, host=BIND_HOST, port=PORT, log_level="warning")
-    finally:
-        try: bridge._exit_video_power_save()
-        except Exception: pass
+    # Keep power_save_saved.json on disk across systemd restarts so _restore_leftover_power_save()
+    # reliably restores IR/eyes on the next fresh connect (child QEMU may already be stopping on SIGTERM).
+    uvicorn.run(app, host=BIND_HOST, port=PORT, log_level="warning")

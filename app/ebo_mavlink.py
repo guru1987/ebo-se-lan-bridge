@@ -258,6 +258,14 @@ def decode_telemetry(frame: MAVFrame) -> dict[str, Any] | None:
             return {"camera": {"recording": bool(p[0]), "trigger_photo": bool(p[1])}}
         if mid == 48 and len(p) == 3:
             return {"mcu": {"system_mode": p[0], "auto_mode_type": p[1], "tracking": bool(p[2])}}
+        if mid == 203 and len(p) >= 8:
+            bit_status = struct.unpack_from("<Q", p, 0)[0]
+            return {"ebo_status": {"bit_status": bit_status, "active": bool((bit_status >> 3) & 1),
+                    "flag4": bool((bit_status >> 4) & 1), "raw_hex": p.hex()}}
+        if mid == 222 and len(p) == 2:
+            val = struct.unpack("<H", p)[0]
+            return {"heartbeat": {"extra_value": val, "docked_bit": bool(p[0] & 0x04),
+                    "idle_bit": bool(p[1] & 0x08), "upgrade_bit": bool(val >= 4096)}}
     except struct.error:
         return None
     return None

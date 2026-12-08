@@ -5,7 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "app"))
 
-from ebo_mavlink import (CRC_EXTRA, FrameBuilder, MAVLinkV1Stream, TimedTask,
+from ebo_mavlink import (CRC_EXTRA, FrameBuilder, MAVFrame, MAVLinkV1Stream, TimedTask,
                          decode_telemetry, parse_parameter_value,
                          parse_file_server_info, parse_timed_task)
 
@@ -95,3 +95,33 @@ def test_battery_and_motion_telemetry_decode():
     motor = MAVLinkV1Stream().feed(builder.frame(210, struct.pack("<hhB", -12, 13, 2)))[0]
     assert decode_telemetry(motor) == {
         "motor_speed": {"right": -12, "left": 13, "control_mode": 2}}
+
+
+def test_ebo_status_and_heartbeat_telemetry_decode():
+    # Live EBO SE msg 203 (RX-only, 20-byte payload, bit 3 = active, bit 4 = flag4)
+    p203 = struct.pack("<Q", 0x08) + b"\x00" * 12
+    st_active = MAVFrame(message_id=203, sequence=0, system_id=1, component_id=1, payload=p203)
+    assert decode_telemetry(st_active) == {
+        "ebo_status": {
+            "bit_status": 8,
+            "active": True,
+            "flag4": False,
+            "raw_hex": p203.hex(),
+        }
+    }
+    st_flag4 = MAVFrame(message_id=203, sequence=1, system_id=1, component_id=1, payload=struct.pack("<Q", 0x18))
+    assert decode_telemetry(st_flag4)["ebo_status"]["active"] is True
+    assert decode_telemetry(st_flag4)["ebo_status"]["flag4"] is True
+
+    # Live EBO SE msg 222 (RX-only, 2-byte heartbeat: 0x0004 = docked, 0x0800 = idle, >=4096 = upgrade)
+    hb_docked = MAVFrame(message_id=222, sequence=2, system_id=1, component_id=1, payload=struct.pack("<H", 0x0004))
+    assert decode_telemetry(hb_docked) == {
+        "heartbeat": {"extra_value": 4, "docked_bit": True, "idle_bit": False, "upgrade_bit": False}
+    }
+    hb_idle = MAVFrame(message_id=222, sequence=3, system_id=1, component_id=1, payload=struct.pack("<H", 0x0800))
+    assert decode_telemetry(hb_idle) == {
+        "heartbeat": {"extra_value": 2048, "docked_bit": False, "idle_bit": True, "upgrade_bit": False}
+    }
+    hb_upg = MAVFrame(message_id=222, sequence=4, system_id=1, component_id=1, payload=struct.pack("<H", 0x1004))
+    assert decode_telemetry(hb_upg)["heartbeat"]["upgrade_bit"] is True
+    assert decode_telemetry(hb_upg)["heartbeat"]["docked_bit"] is True
