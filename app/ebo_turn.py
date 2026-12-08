@@ -27,18 +27,20 @@ import threading
 import time
 
 DEFAULTS = {
-    "rx": 0.6,
+    # Calibrated 2026-12-02 live on laminate floor (control-speed=14, overhead ruler):
+    # rx=0.6 at 0.10-0.20s was below stiction (0 deg x10); rx=1.0 gives clean on-the-spot turns (<4.4 mm shift):
+    # right 0.20s=+14.7 deg, 0.30s=+50.6 deg; left 0.14s=-5.4 deg, 0.20s=-29.2 deg, 0.30s=-55.8 deg.
+    "rx": 1.0,
     # pulse seconds per kind and side; nominal |deg| they usually give (adapted during a run)
-    "dur": {"blip": {"right": 0.10, "left": 0.10}, "full": {"right": 0.20, "left": 0.20}},
-    "nominal": {"blip": {"right": 15.0, "left": 15.0}, "full": {"right": 50.0, "left": 61.0}},
-    "blip_min": {"right": 7.0, "left": 7.0},   # smallest blip seen (deg); a blip is only tried if
+    "dur": {"blip": {"right": 0.20, "left": 0.17}, "full": {"right": 0.30, "left": 0.30}},
+    "nominal": {"blip": {"right": 15.0, "left": 16.0}, "full": {"right": 50.0, "left": 56.0}},
+    "blip_min": {"right": 6.0, "left": 5.0},   # smallest blip seen (deg); a blip is only tried if
                                                # some outcome could land within the tolerance
     "full_min_frac": 0.8,       # use a full pulse when remaining >= 0.8 x the side's nominal full turn
     "blip_step": 0.02,          # a lost blip (< lost_deg) lengthens that side's blip by this much,
                                 # a blip that became a full turn shortens it by this much
-    "blip_max": 0.14,
-    "blip_min_dur": 0.06,       # Juraj 2026-10-04 (20 ms frames + warm-up): left 0.06 and 0.13 s gave
-                                # small, usable steps -> short left blips are allowed and adapted
+    "blip_max": 0.26,
+    "blip_min_dur": 0.14,       # 2026-12-02: below 0.14 s at rx=1.0 gives ~0 deg right / -5 deg left
     "lost_deg": 2.0,
     "settle_s": 0.45,           # legacy fixed wait (settle_mode "still" only)
     "still_wait_s": 3.0,
@@ -213,9 +215,10 @@ class TurnError(Exception):
     pass
 
 
-def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=None):
+def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=None, stopped=None):
     """pulse(rx, seconds) -> (ok, info, t_end) where t_end = time.monotonic() after the last frame.
     vision: object with still(after, max_wait) / yaw(a, b) / chain(a, b, t0, t1) returning dicts.
+    stopped (optional): () -> bool; checked before/after each pulse so /stop aborts immediately.
     Returns the /turn result dict."""
     cfg = cfg or load_config()
     nom = json.loads(json.dumps(cfg["nominal"]))
@@ -244,6 +247,8 @@ def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=
 
     start_sec = ref_sec = sectors_now()
     for n in range(max_pulses):
+        if stopped and stopped():
+            return result(False, "stopped by /stop")
         rem = target - total
         if abs(rem) <= tol:
             return result(True, "within tolerance")
@@ -257,6 +262,8 @@ def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=
         secs = dur[kind][side]
         t_start = time.monotonic()
         ok, info, t_end = pulse(sign * cfg["rx"], secs)
+        if stopped and stopped():
+            return result(False, "stopped by /stop")
         if not ok:
             return result(False, "pulse refused: " + str(info.get("reason") or info))
         if cfg.get("settle_mode", "settle") == "settle" and hasattr(vision, "settle"):

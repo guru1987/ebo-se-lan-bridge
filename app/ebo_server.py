@@ -12,7 +12,7 @@ Web panel:     EBO_WEB_USER EBO_WEB_PASS               (HTTP basic; disabled if 
 MQTT:          EBO_MQTT_HOST [EBO_MQTT_PORT EBO_MQTT_USER EBO_MQTT_PASS]
 Other:         EBO_DIR (/opt/ebo)  EBO_PORT (8000)  EBO_BIND (127.0.0.1)
 """
-import os, json, math, time, struct, threading, subprocess, secrets, socket, base64, urllib.request, urllib.error, http.cookiejar, tempfile
+import asyncio, os, json, math, time, struct, threading, subprocess, secrets, socket, base64, urllib.request, urllib.error, http.cookiejar, tempfile
 from dataclasses import replace
 from pathlib import Path
 from fastapi import FastAPI, Body, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -273,6 +273,9 @@ class Bridge:
         self._a_lock = threading.Lock()
         self._ctrl_lock = threading.Lock()  # keep fd3 frames atomic across HTTP/WebSocket threads
         self._speaker_ready = threading.Event()
+        # set when the native side reports "speaker stopped" (robot session lost, e.g. a mobile-data
+        # gap): the /ws/talk handler then closes so ebo-eye reopens a fresh speaker session
+        self._speaker_lost = threading.Event()
         self._speaker_error = None
         self._speaker_state_lock = threading.Lock()
         self._initial_refresh_started = False
@@ -447,6 +450,8 @@ class Bridge:
                 if not self._initial_refresh_started:
                     self._initial_refresh_started = True
                     threading.Thread(target=self.refresh_parameters, daemon=True).start()
+            if "speaker stopped" in s:
+                self._speaker_lost.set()
             if "speaker ready " in s:
                 with self._speaker_state_lock:
                     self._speaker_error = None
@@ -769,6 +774,7 @@ class Bridge:
         with self._speaker_state_lock:
             self._speaker_error = None
             self._speaker_ready.clear()
+        self._speaker_lost.clear()
         self._send_command(2)
         if not self._speaker_ready.wait(timeout):
             try: self._send_command(4)
@@ -860,10 +866,10 @@ def do_action(name: str, final_approach=None) -> bool:
             if pre is not None:
                 dockwatch.start_blocked(prewake=_last_dock_prewake, pre=pre)
                 return True
-        for _ in range(5): bridge.send_rdt(command_frame(CMD_DOCK)); time.sleep(0.15)
         if dockwatch is not None:
             dockwatch.start(prewake=_last_dock_prewake, stop_m=DOCKWATCH_FINAL_STOP_M if final else None,
                             final_approach=final)
+        for _ in range(5): bridge.send_rdt(command_frame(CMD_DOCK)); time.sleep(0.15)
     elif name in SPECIAL_MOTION_COMMANDS:
         # ROLA sends exactly one COMMAND_MINI frame for a selected motion.
         bridge.send_rdt(command_frame(SPECIAL_MOTION_COMMANDS[name]))
@@ -1153,15 +1159,21 @@ DOCK_REASON = "on the dock: only straight forward allowed — drive off first"
 _dock_log_last = {}
 
 
+CHARGE_STALE_S = float(os.environ.get("EBO_CHARGE_STALE_S", "10.0"))
+
+
 def dock_refusal(ly: float, rx: float, client: str = "-", via: str = "move"):
     """None = allowed. While the robot is charging/docked (charge == 1) or its charge state is
-    unknown/odd (anything but 0 = unplugged), only a straight FORWARD move (ly > 0 and rx == 0) is
-    allowed; any turn or backwards move is refused. A pure stop (ly == 0 and rx == 0) is always fine.
+    unknown/odd/stale (F54 #27: anything but fresh 0 = unplugged), only a straight FORWARD move
+    (ly > 0 and rx == 0) is allowed; any turn or backwards move is refused. A pure stop is fine.
     Undock/dock actions are not moves and are unaffected. No motor frame is sent on refusal."""
     charge = bridge.charge if bridge else -1
+    bat_t = getattr(bridge, "telemetry_updated", {}).get("battery", 0.0) if bridge else 0.0
+    if charge == 0 and (bat_t <= 0.0 or (time.time() - bat_t) > CHARGE_STALE_S):
+        charge = -1   # F54 #27: stale battery telemetry -> fail-safe to assuming docked
     if charge == 0 or (ly == 0 and rx == 0) or (ly > 0 and rx == 0):
         return None
-    why = DOCK_REASON if charge == 1 else DOCK_REASON.replace("on the dock", "charge state unknown, assuming on the dock")
+    why = DOCK_REASON if charge == 1 else DOCK_REASON.replace("on the dock", "charge state unknown/stale, assuming on the dock")
     info = {"ok": False, "refused": True, "refused_by": "dock", "dock_guard": True,
             "reason": why, "charge": charge, "ly": ly, "rx": rx}
     key = (via, charge, ly > 0, ly < 0, rx != 0)
@@ -1180,6 +1192,10 @@ def _guard_result(info, phase, moved_s=0.0):
 
 def do_move(ly: float, rx: float, duration: float = 0.4):
     """Every bridge move goes through here (adds the driven distance to the path-since-dock estimate)."""
+    # F54 #23: enforce dock guard inside do_move so MQTT/internal callers cannot turn/back on the dock
+    refusal = dock_refusal(ly, rx, via="do_move")
+    if refusal is not None:
+        return refusal
     with _path_since_dock["lock"]:
         if bridge.charge == 1:
             _path_since_dock["m"] = 0.0
@@ -1194,24 +1210,38 @@ def do_move(ly: float, rx: float, duration: float = 0.4):
 def _do_move_core(ly: float, rx: float, duration: float = 0.4):
     """Returns {"ok": True, ...} or, when the depth guard stopped/refused a forward move,
     {"ok": False, "stopped_by_guard": True, "phase": "start"|"moving", "reason", "free_ahead_m", ...}."""
+    stop0 = _stop_count   # F54 #10: global /stop aborts any active move on the next 20 ms frame
     n = motor_frame_count(duration)
     if guard is None or ly <= 0:
         w = warmup_if_idle()
         t0 = time.monotonic()
+        aborted = False
         for i in range(n):
+            if _stop_count != stop0:
+                aborted = True
+                break
             send_motor(ly=ly, rx=rx)
             _sleep_until(t0 + (i + 1) * MOTOR_FRAME_S)
         send_motor()
-        out = {"ok": True, "warmup_s": w, "moved_s": round(time.monotonic() - t0, 3)}
+        out = {"ok": not aborted, "warmup_s": w, "moved_s": round(time.monotonic() - t0, 3)}
+        if aborted:
+            out["stopped"] = True
+            out["reason"] = "stopped by /stop"
         if guard is None and ly > 0:
             out["guard"] = "off"
         return out
     ok, info = guard.wait_ready(GUARD_START_WAIT_S)
+    if _stop_count != stop0:
+        send_motor()
+        return {"ok": False, "stopped": True, "moved_s": 0.0, "reason": "stopped by /stop"}
     if not ok:
         send_motor()
         print(f"[guard] refused forward move: {json.dumps(info)}", flush=True)
         return _guard_result(info, "start")
     w = warmup_if_idle()
+    if _stop_count != stop0:
+        send_motor()
+        return {"ok": False, "stopped": True, "moved_s": 0.0, "warmup_s": w, "reason": "stopped by /stop"}
     if w:
         ok2, last2, _ = guard.verdict
         if not ok2:   # the view changed during the warm-up: re-decide, never move on a bad verdict
@@ -1227,7 +1257,11 @@ def _do_move_core(ly: float, rx: float, duration: float = 0.4):
     start_info = info
     t0 = time.monotonic()
     tripped = None
+    aborted = False
     for i in range(n):
+        if _stop_count != stop0:
+            aborted = True
+            break
         with guard.lock:
             tr = guard.trip
             if tr is not None and tr.get("move_id") == mid:
@@ -1240,6 +1274,9 @@ def _do_move_core(ly: float, rx: float, duration: float = 0.4):
             guard.forward_until = 0.0
         send_motor()
     moved = time.monotonic() - t0
+    if aborted:
+        return {"ok": False, "stopped": True, "moved_s": round(moved, 2), "warmup_s": w,
+                "reason": "stopped by /stop"}
     if tripped is not None:
         r = _guard_result(tripped, "moving", moved); r["warmup_s"] = w
         return r
@@ -1303,6 +1340,7 @@ DOCKWATCH_SHRINK_N = max(2, int(os.environ.get("EBO_DOCKWATCH_SHRINK_N", "3")))
 DOCKWATCH_MIN_SHRINK_M = float(os.environ.get("EBO_DOCKWATCH_MIN_SHRINK_M", "0.02"))
 DOCKWATCH_MAX_STEP_M = float(os.environ.get("EBO_DOCKWATCH_MAX_STEP_M", "0.15"))
 DOCKWATCH_STALE_S = float(os.environ.get("EBO_DOCKWATCH_STALE_S", "1.0"))
+DOCKWATCH_MAX_BLIND_S = float(os.environ.get("EBO_DOCKWATCH_MAX_BLIND_S", "2.5"))
 DOCKWATCH_CONFIRM_S = float(os.environ.get("EBO_DOCKWATCH_CONFIRM_S", "3.0"))
 DOCKWATCH_WAKE_EVERY_S = 5.0
 # Recovery (Juraj 2026-10-02): after a STOP the obstacle is usually clearly on one side (the routine
@@ -1425,6 +1463,14 @@ class DockWatch:
         return {"watching": True, "watch_id": wid, "stop_m": stop_m, "timeout_s": DOCKWATCH_TIMEOUT_S,
                 "final_approach": bool(final_approach)}
 
+    def cancel(self):
+        """F54 #10: cancel any active dockwatch / recovery when POST /stop is called."""
+        with self.lock:
+            if self.current is not None:
+                self.watch_id += 1
+                self.current = None
+                self.last_event = {"kind": "cancelled", "message": "dockwatch cancelled by /stop", "t": time.time()}
+
     def pre_check(self):
         """Before CMD_DOCK: a fresh reading whose WIDE free distance is already < DOCKWATCH_STOP_M
         -> {"free_m", "corridor", "sectors", "kind"}; otherwise None (dock normally)."""
@@ -1519,25 +1565,47 @@ class DockWatch:
         def docked():
             return bridge.charge == 1
 
+        def recovery_turn(deg, fallback_rx, fallback_s):
+            """F54 #20: closed-loop camera turn for DockWatch recovery (falls back to timed move if video unavailable)."""
+            stop0 = _stop_count
+            if not bridge.paused and _turn_lock.acquire(blocking=False):
+                try:
+                    if _turn_video_on():
+                        r_t = ebo_turn.run_turn(
+                            float(deg), 12.0, 12, _turn_pulse, turn_vision(),
+                            ebo_turn.load_config(), log=lambda m: print(m, flush=True),
+                            depth=_turn_depth, stopped=lambda: gone() or _stop_count != stop0)
+                        return {"ok": bool(r_t.get("ok")), "turned_deg": r_t.get("turned_deg"),
+                                "method": "closed_loop", "reason": r_t.get("reason")}
+                except Exception as e:
+                    print(f"[dockwatch] closed-loop turn fallback ({e})", flush=True)
+                finally:
+                    _turn_lock.release()
+            r_m = do_move(0.0, fallback_rx, fallback_s)
+            return {**r_m, "method": "timed_fallback"}
+
+        turn_deg = 90.0 if side == "right" else -90.0
         print(f"[dockwatch] recover {attempt + 1}/{DOCKWATCH_RECOVER_MAX}: obstacle {free:.2f} m on the "
               f"{obstacle_side}, sidestep {side} {json.dumps(sinfo)}", flush=True)
-        r = do_move(0.0, rx, DOCKWATCH_TURN_S)
-        steps.append({"turn": side, "ok": r.get("ok")})
+        r = recovery_turn(turn_deg, rx, DOCKWATCH_TURN_S)
+        steps.append({"turn": side, "deg": turn_deg, "turned_deg": r.get("turned_deg"),
+                      "method": r.get("method"), "ok": r.get("ok")})
         if gone():
             return
         if docked():
             return self._end(wid, {**base, "kind": "docked", "message": "docked (charging)", "steps": steps})
         r = do_move(DOCKWATCH_SIDESTEP_LY, 0.0, fwd_s)
         steps.append({"forward_m": DOCKWATCH_SIDESTEP_M, "side": side, "ok": r.get("ok"), "reason": r.get("reason")})
-        went, back_rx = side, -rx
+        went, back_rx, back_deg = side, -rx, -turn_deg
         if not r.get("ok"):
             first_reason = r.get("reason") or "guard"
             if gone():
                 return
             # the chosen side is blocked too: turn 180 deg and try the other side once
             print(f"[dockwatch] sidestep {side} refused ({first_reason}) - turning 180 to try {other}", flush=True)
-            r = do_move(0.0, -rx, 2 * DOCKWATCH_TURN_S)
-            steps.append({"turn": other, "deg": 180, "ok": r.get("ok")})
+            r = recovery_turn(-2.0 * turn_deg, -rx, 2 * DOCKWATCH_TURN_S)
+            steps.append({"turn": other, "deg": 180, "turned_deg": r.get("turned_deg"),
+                          "method": r.get("method"), "ok": r.get("ok")})
             if gone():
                 return
             if docked():
@@ -1551,11 +1619,12 @@ class DockWatch:
                 self._add_notice(msg)
                 print(f"[dockwatch] recover aborted (both sides) {json.dumps(steps)}", flush=True)
                 return self._end(wid, {**base, "kind": "recovery_aborted", "message": msg, "steps": steps})
-            went, back_rx = other, rx
+            went, back_rx, back_deg = other, rx, turn_deg
         if gone():
             return
-        r = do_move(0.0, back_rx, DOCKWATCH_TURN_S)
-        steps.append({"turn_back": "right" if back_rx > 0 else "left", "ok": r.get("ok")})
+        r = recovery_turn(back_deg, back_rx, DOCKWATCH_TURN_S)
+        steps.append({"turn_back": "right" if back_rx > 0 else "left", "deg": back_deg,
+                      "turned_deg": r.get("turned_deg"), "method": r.get("method"), "ok": r.get("ok")})
         if gone():
             return
         msg = (f"{what}: obstacle {free:.2f} m on the {obstacle_side} - sidestepped {went}"
@@ -1604,9 +1673,10 @@ class DockWatch:
         t0 = time.monotonic()
         values, last_seq, last_wake = [], None, -1e9
         stop_at = stop_free = None   # monotonic time / distance of the STOP
+        blind_since = None           # F54 #2: fail-closed if depth stays blind >= DOCKWATCH_MAX_BLIND_S
         while True:
             if self.watch_id != wid:
-                return   # superseded by a newer dock action
+                return   # superseded by a newer dock action or /stop
             now = time.monotonic()
             if bridge.charge == 1:
                 ev = {"kind": "docked", "message": "docked (charging)"}
@@ -1642,8 +1712,19 @@ class DockWatch:
                     if guard is not None and now - last_wake >= DOCKWATCH_WAKE_EVERY_S:
                         last_wake = now
                         guard.wake()
+                    if stop_at is None and now - t0 >= 2.0:
+                        if blind_since is None:
+                            blind_since = now
+                        elif now - blind_since >= DOCKWATCH_MAX_BLIND_S:
+                            self._stop_robot()
+                            msg = f"docking stopped: depth blind for {now - blind_since:.1f} s (fail-closed)"
+                            self._add_notice(msg)
+                            ev = {"kind": "stopped_blind", "message": msg, "elapsed_s": round(now - t0, 1)}
+                            print(f"[dockwatch] STOP_BLIND {json.dumps(ev)}", flush=True)
+                            return self._end(wid, ev)
                 time.sleep(DOCKWATCH_POLL_S)
                 continue
+            blind_since = None
             last_seq = rd.get("seq")
             if "free_ahead_wide_m" in rd:
                 free, kind, corridor = rd.get("free_ahead_wide_m"), rd.get("free_ahead_wide_kind"), "wide"
@@ -2186,10 +2267,11 @@ def turn(t: Turn, request: Request):
     try:
         if not _turn_video_on():
             return {"ok": False, "reason": "robot video is not running"}
+        stop0 = _stop_count
         try:
             res = ebo_turn.run_turn(t.deg, t.tol, t.max_pulses, _turn_pulse, turn_vision(),
                                     ebo_turn.load_config(), log=lambda m: print(m, flush=True),
-                                    depth=_turn_depth)
+                                    depth=_turn_depth, stopped=lambda: _stop_count != stop0)
         except ebo_turn.TurnError as e:
             send_motor()
             res = {"ok": False, "target_deg": t.deg, "turned_deg": None, "pulses": [],
@@ -2199,6 +2281,100 @@ def turn(t: Turn, request: Request):
         return with_dockwatch_notice(res)
     finally:
         _turn_lock.release()
+
+
+class GotoReq(BaseModel):
+    u: Optional[float] = Field(default=None, ge=0.0, le=1.0, description="normalized image x (0=left, 1=right)")
+    v: Optional[float] = Field(default=None, ge=0.0, le=1.0, description="normalized image y (0=top, 1=bottom)")
+    bearing_deg: Optional[float] = Field(default=None, ge=-180.0, le=180.0, description="+ = right (CW)")
+    range_m: Optional[float] = Field(default=None, ge=0.0, le=3.5, description="horizontal distance in metres")
+    stop_m: float = Field(default=0.28, ge=0.15, le=1.0, description="stop this far short of the target")
+    tol_deg: float = Field(default=7.0, ge=2.0, le=20.0)
+
+
+def _fetch_depth_point(u: float, v: float, camera: str = "ebo_se"):
+    base = os.environ.get("EBO_DEPTH_URL", "http://127.0.0.1:8040").rstrip("/")
+    if "/depth/" in base:
+        base = base.split("/depth/")[0]
+    url = f"{base}/depth/point?camera={camera}&u={u:.4f}&v={v:.4f}"
+    hdrs = {}
+    if WEB_USER:
+        hdrs["Authorization"] = "Basic " + base64.b64encode(f"{WEB_USER}:{WEB_PASS}".encode()).decode()
+    req = urllib.request.Request(url, headers=hdrs)
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=15) as r:
+        return json.loads(r.read())
+
+
+@app.post("/goto")
+def goto(g: GotoReq, request: Request):
+    """Point-and-go delivery: project (u, v) via local DepthPro2-B (or use bearing_deg + range_m),
+    turn closed-loop to bearing, then drive guarded legs to range_m - stop_m."""
+    client = request.client.host if request.client else "-"
+    pt = None
+    if g.u is not None and g.v is not None:
+        try:
+            pt = _fetch_depth_point(g.u, g.v, "ebo_se")
+        except Exception as e:
+            return {"ok": False, "reason": f"depth/point failed: {e}"}
+        if not pt.get("ok"):
+            return {"ok": False, "reason": pt.get("reason", "no depth at pixel"), "point": pt}
+        if pt.get("view_blocked"):
+            return {"ok": False, "reason": "view blocked", "point": pt}
+        bearing = float(pt["bearing_deg"])
+        rng = float(pt["range_m"])
+    elif g.bearing_deg is not None and g.range_m is not None:
+        bearing = float(g.bearing_deg)
+        rng = float(g.range_m)
+    else:
+        raise HTTPException(status_code=400, detail="provide either (u, v) or (bearing_deg, range_m)")
+
+    drive_m = max(0.0, min(2.5, rng - float(g.stop_m)))
+    target_info = {"u": g.u, "v": g.v, "bearing_deg": round(bearing, 1), "range_m": round(rng, 3),
+                   "stop_m": g.stop_m, "drive_m": round(drive_m, 3), "point": pt}
+    stop0 = _stop_count
+    turn_res = None
+    if abs(bearing) > g.tol_deg:
+        refusal = dock_refusal(0.0, 1.0 if bearing >= 0 else -1.0, client, "goto")
+        if refusal is not None:
+            return with_dockwatch_notice({**refusal, "target": target_info})
+        if bridge.paused:
+            return {"ok": False, "reason": "bridge paused", "target": target_info}
+        if not _turn_lock.acquire(blocking=False):
+            return {"ok": False, "reason": "another turn is running", "target": target_info}
+        try:
+            if not _turn_video_on():
+                return {"ok": False, "reason": "robot video is not running", "target": target_info}
+            turn_res = ebo_turn.run_turn(bearing, g.tol_deg, 10, _turn_pulse, turn_vision(),
+                                         ebo_turn.load_config(), log=lambda m: print(m, flush=True),
+                                         depth=_turn_depth, stopped=lambda: _stop_count != stop0)
+        finally:
+            _turn_lock.release()
+        if not turn_res.get("ok"):
+            return with_dockwatch_notice({"ok": False, "phase": "turn", "reason": turn_res.get("reason"),
+                                          "target": target_info, "turn": turn_res, "legs": [], "moved_m": 0.0})
+    legs = []
+    moved_m = 0.0
+    rem = drive_m
+    speed_mps = float(os.environ.get("EBO_GOTO_SPEED_MPS", "0.11"))
+    while rem >= 0.04:
+        if _stop_count != stop0:
+            return with_dockwatch_notice({"ok": False, "phase": "drive", "reason": "stopped by /stop",
+                                          "target": target_info, "turn": turn_res, "legs": legs, "moved_m": round(moved_m, 3)})
+        leg_m = min(0.35, rem)
+        dur = max(0.25, min(2.5, leg_m / speed_mps))
+        r = do_move(0.6, 0.0, dur)
+        est = float(r.get("moved_s") or 0.0) * speed_mps
+        moved_m += est
+        legs.append({"ask_m": round(leg_m, 3), "moved_s": r.get("moved_s"), "est_m": round(est, 3),
+                     "ok": r.get("ok"), "stopped_by_guard": r.get("stopped_by_guard"), "reason": r.get("reason")})
+        if not r.get("ok"):
+            # Stopping because depth guard saw the target itself near stop_m is a clean guarded arrival
+            return with_dockwatch_notice({"ok": bool(r.get("stopped_by_guard")), "arrived_by_guard": bool(r.get("stopped_by_guard")),
+                                          "phase": "drive", "reason": r.get("reason") or "stopped",
+                                          "target": target_info, "turn": turn_res, "legs": legs, "moved_m": round(moved_m, 3)})
+        rem -= est
+    return with_dockwatch_notice({"ok": True, "phase": "done", "reason": "arrived",
+                                  "target": target_info, "turn": turn_res, "legs": legs, "moved_m": round(moved_m, 3)})
 
 
 # Analog joystick: the panel POSTs the current vector at ~15 Hz while dragging. Each call
@@ -2252,7 +2428,7 @@ def drive(m: Move, request: Request):
                 return _guard_result(info, "drive")
             guard.forward_until = time.monotonic() + 0.4
             send_motor(ly=m.ly, rx=m.rx)
-        _last_drive = time.time()
+        _last_drive = time.monotonic()
         return {"ok": True}
     if (m.ly != 0 or m.rx != 0) and link_idle():
         if not _warm_lock.acquire(blocking=False):
@@ -2262,18 +2438,21 @@ def drive(m: Move, request: Request):
         finally:
             _warm_lock.release()
     send_motor(ly=m.ly, rx=m.rx)
-    _last_drive = time.time()
+    _last_drive = time.monotonic()
     return {"ok": True}
 
 def _drive_watchdog():
+    """F54 #24: monotonic 20 ms deadman repeating zero frames so a dropped packet never leaves EBO rolling."""
     global _last_drive
     while True:
-        time.sleep(0.1)
-        if _last_drive and (time.time() - _last_drive) > 0.35:
+        time.sleep(0.02)
+        if _last_drive and (time.monotonic() - _last_drive) > 0.35:
             _last_drive = 0.0
             try:
                 with cmdlog.origin("watchdog"):
-                    send_motor()   # deadman stop
+                    for _ in range(4):
+                        send_motor()   # repeated deadman stop
+                        time.sleep(0.02)
             except Exception: pass
 
 @app.post("/stop")
@@ -2281,6 +2460,8 @@ def stop():
     global _last_drive, _stop_count
     _last_drive = 0.0
     _stop_count += 1
+    if dockwatch is not None:
+        dockwatch.cancel()
     for _ in range(3): send_motor(); time.sleep(0.02)
     return {"ok": True}
 
@@ -2407,6 +2588,15 @@ async def talk(websocket: WebSocket):
 
         await websocket.send_json({"type": "ready", "format": "pcm_s16le", "rate": 8000,
                                    "channels": 1, "max_bytes": 1280})
+
+        async def _speaker_watch():   # robot session lost -> close, ebo-eye reopens the speaker
+            while True:
+                await asyncio.sleep(1.0)
+                if bridge is None or bridge._speaker_lost.is_set():
+                    print("[supervisor] talkback: speaker lost, closing talk session", flush=True)
+                    await websocket.close(code=1011, reason="speaker lost")
+                    return
+        watch = asyncio.create_task(_speaker_watch())
         # At 8 kHz mono PCM16 the natural rate is 16 kB/s. Allow a 200 ms burst,
         # then reject clients that continuously outrun real time.
         budget = 3200.0
@@ -2421,9 +2611,11 @@ async def talk(websocket: WebSocket):
                 return
             budget -= len(pcm)
             await run_in_threadpool(bridge.speaker_send_pcm, pcm)
-    except WebSocketDisconnect:
+    except (WebSocketDisconnect, RuntimeError):
         pass
     finally:
+        if "watch" in locals():
+            watch.cancel()
         if started and bridge:
             try: await run_in_threadpool(bridge.speaker_stop)
             except Exception: pass
