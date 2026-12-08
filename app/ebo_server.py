@@ -990,7 +990,9 @@ DOCK_PREWAKE_S = float(os.environ.get("EBO_DOCK_PREWAKE_S", "8"))
 # robot has driven at most EBO_DOCK_NEAR_PATH_M (forward + back, estimated from the bridge's own moves)
 # since it last stood on the dock. final_approach=0 forces the normal watch.
 DOCK_NEAR_PATH_M = float(os.environ.get("EBO_DOCK_NEAR_PATH_M", "0.8"))
-DOCKWATCH_FINAL_STOP_M = float(os.environ.get("EBO_DOCKWATCH_FINAL_STOP_M", "0.06"))
+# Calibrated 2026-12-08 live: EBO's firmware dock weave approaches nose-first to ~0.03-0.05 m of the
+# white dock IR tower before spinning 180° onto the pins; 0.06 m false-tripped right at the tower.
+DOCKWATCH_FINAL_STOP_M = float(os.environ.get("EBO_DOCKWATCH_FINAL_STOP_M", "0.02"))
 _path_since_dock = {"m": None, "lock": threading.Lock()}   # None = unknown (no dock seen since start)
 
 
@@ -1091,6 +1093,46 @@ GUARD_DRIVE_WAIT_S = 0.3   # /drive: how long one call waits for a verdict befor
 GUARD_STALE_S = 0.5
 GUARD_POLL_S = 0.03
 STOP_FREE_DEFAULT, STOP_FREE_MIN, STOP_FREE_MAX = 0.25, 0.05, 1.5
+GUARD_PROGRESSIVE = os.environ.get("EBO_GUARD_PROGRESSIVE", "1") != "0"
+STALL_GUARD_ENABLED = os.environ.get("EBO_STALL_GUARD", "1") != "0"
+STALL_MIN_LY = 0.45
+STALL_WARMUP_S = 0.75
+
+
+def progressive_stop_free_m(base_stop_m: float, ly: float | None = None) -> float:
+    """Speed-proportional stopping distance:
+      crawl (ly<=0.35) -> ~0.15-0.17 m, cruise (ly=0.60) -> 0.22 m, full (ly=1.0) -> 0.30 m,
+    scaled cleanly by base_stop_m / 0.25 so explicit config overrides are respected."""
+    if not GUARD_PROGRESSIVE or ly is None or ly <= 0:
+        return base_stop_m
+    prog = max(0.15, min(0.30, 0.10 + 0.20 * abs(float(ly))))
+    scaled = prog * (float(base_stop_m) / STOP_FREE_DEFAULT)
+    return round(max(STOP_FREE_MIN, min(STOP_FREE_MAX, scaled)), 3)
+
+
+def stall_delta_threshold_a(ly: float) -> float:
+    """Empirical Phase 2/4A motor stall current delta above pre-move idle baseline (cancels IR +290 mA).
+    Free rolling stays <= +0.224 A across ly=0.35..1.00; stalls hit +0.33 A (0.55) to +0.52 A (1.00)."""
+    return round(max(0.28, 0.16 + 0.24 * abs(float(ly))), 3)
+
+
+def _live_battery_sample():
+    """Return (current_a, updated_ts, charge_status) if fresh numeric battery telemetry exists, else None."""
+    if not bridge:
+        return None
+    tel = getattr(bridge, "telemetry", None)
+    upd = getattr(bridge, "telemetry_updated", None)
+    if not isinstance(tel, dict) or not isinstance(upd, dict):
+        return None
+    bat = tel.get("battery")
+    bat_t = upd.get("battery")
+    if not isinstance(bat, dict) or not isinstance(bat_t, (int, float)):
+        return None
+    cur = bat.get("current")
+    chg = bat.get("charge_status")
+    if not isinstance(cur, (int, float)) or not isinstance(chg, int):
+        return None
+    return float(cur), float(bat_t), int(chg)
 
 
 class DepthGuard:
@@ -1102,6 +1144,7 @@ class DepthGuard:
         self.lock = threading.Lock()   # motor frames of guarded moves and guard stops go through it
         self.poll_until = 0.0          # monotonic: poll the depth until then
         self.forward_until = 0.0       # monotonic: forward motion commanded until then
+        self.active_ly = None          # active forward throttle for progressive stop_free_m
         self.move_id = 0
         self.trip = None               # {"move_id", "reason", reading...} of the last guard stop
         self.verdict = (False, {"reason": "no depth reading yet"}, 0.0)   # (ok, info, monotonic t)
@@ -1111,24 +1154,27 @@ class DepthGuard:
         self.drive_wait = threading.Lock()   # /drive: only one call at a time waits for a wake
         threading.Thread(target=self._loop, name="depth-guard", daemon=True).start()
 
-    def stop_free_m(self):
+    def stop_free_m(self, ly: float | None = None):
         try:
             mt = os.stat(self.cfg_path).st_mtime if self.cfg_path else None
         except OSError:
             mt = None
         if mt is None:
-            return STOP_FREE_DEFAULT
-        if mt != self._cfg[0]:
-            v = STOP_FREE_DEFAULT
-            try:
-                with open(self.cfg_path) as f:
-                    x = json.load(f).get("stop_free_m")
-                if isinstance(x, (int, float)) and not isinstance(x, bool) and STOP_FREE_MIN <= x <= STOP_FREE_MAX:
-                    v = float(x)
-            except (OSError, ValueError, AttributeError):
-                pass
-            self._cfg = (mt, v)
-        return self._cfg[1]
+            base = STOP_FREE_DEFAULT
+        else:
+            if mt != self._cfg[0]:
+                v = STOP_FREE_DEFAULT
+                try:
+                    with open(self.cfg_path) as f:
+                        x = json.load(f).get("stop_free_m")
+                    if isinstance(x, (int, float)) and not isinstance(x, bool) and STOP_FREE_MIN <= x <= STOP_FREE_MAX:
+                        v = float(x)
+                except (OSError, ValueError, AttributeError):
+                    pass
+                self._cfg = (mt, v)
+            base = self._cfg[1]
+        eff_ly = self.active_ly if ly is None else ly
+        return progressive_stop_free_m(base, eff_ly)
 
     def check(self):
         """Poll the depth once -> (ok, info). Anything but a fresh reading with enough room is not ok."""
@@ -1382,21 +1428,56 @@ def do_move(ly: float, rx: float, duration: float = 0.4):
 
 
 def _do_move_core(ly: float, rx: float, duration: float = 0.4):
-    """Returns {"ok": True, ...} or, when the depth guard stopped/refused a forward move,
-    {"ok": False, "stopped_by_guard": True, "phase": "start"|"moving", "reason", "free_ahead_m", ...}."""
+    """Returns {"ok": True, ...} or, when the depth/stall guard stopped/refused a move,
+    {"ok": False, "stopped_by_guard"|"stopped_by_stall": True, "phase": "start"|"moving", "reason", ...}."""
     stop0 = _stop_count   # F54 #10: global /stop aborts any active move on the next 20 ms frame
     n = motor_frame_count(duration)
+
+    # Capture pre-move baseline battery current for ΔI(ly) electrical stall guard (cancels IR LEDs +290 mA)
+    stall_base_i = None
+    stall_thr_a = stall_delta_threshold_a(ly) if (STALL_GUARD_ENABLED and abs(ly) >= STALL_MIN_LY) else None
+    if stall_thr_a is not None:
+        bs0 = _live_battery_sample()
+        if bs0 is not None and bs0[2] == 0 and (time.time() - bs0[1]) <= 3.5:
+            stall_base_i = abs(bs0[0])
+
+    def _check_electrical_stall(t_wall_start: float, elapsed_s: float):
+        if stall_base_i is None or stall_thr_a is None or elapsed_s < STALL_WARMUP_S:
+            return None
+        bs = _live_battery_sample()
+        if bs is None or bs[2] != 0 or bs[1] <= t_wall_start + 0.15:
+            return None
+        delta_i = abs(bs[0]) - stall_base_i
+        if delta_i >= stall_thr_a:
+            return {
+                "ok": False, "stopped_by_stall": True, "phase": "moving",
+                "moved_s": round(elapsed_s, 2),
+                "current_a": round(bs[0], 3), "baseline_current_a": round(-stall_base_i, 3),
+                "delta_current_a": round(delta_i, 3), "stall_threshold_a": stall_thr_a,
+                "reason": f"electrical stall: ΔI +{delta_i:.2f} A >= {stall_thr_a:.2f} A at ly={ly:+.2f}",
+            }
+        return None
+
     if guard is None or ly <= 0:
         w = warmup_if_idle()
         t0 = time.monotonic()
+        t0_wall = time.time()
         aborted = False
+        stalled = None
         for i in range(n):
             if _stop_count != stop0:
                 aborted = True
                 break
+            stalled = _check_electrical_stall(t0_wall, time.monotonic() - t0)
+            if stalled is not None:
+                break
             send_motor(ly=ly, rx=rx)
             _sleep_until(t0 + (i + 1) * MOTOR_FRAME_S)
         send_motor()
+        if stalled is not None:
+            stalled["warmup_s"] = w
+            print(f"[stall] STOP: {json.dumps(stalled)}", flush=True)
+            return stalled
         out = {"ok": not aborted, "warmup_s": w, "moved_s": round(time.monotonic() - t0, 3)}
         if aborted:
             out["stopped"] = True
@@ -1404,53 +1485,66 @@ def _do_move_core(ly: float, rx: float, duration: float = 0.4):
         if guard is None and ly > 0:
             out["guard"] = "off"
         return out
-    ok, info = guard.wait_ready(GUARD_START_WAIT_S)
-    if _stop_count != stop0:
-        send_motor()
-        return {"ok": False, "stopped": True, "moved_s": 0.0, "reason": "stopped by /stop"}
-    if not ok:
-        send_motor()
-        print(f"[guard] refused forward move: {json.dumps(info)}", flush=True)
-        return _guard_result(info, "start")
-    w = warmup_if_idle()
-    if _stop_count != stop0:
-        send_motor()
-        return {"ok": False, "stopped": True, "moved_s": 0.0, "warmup_s": w, "reason": "stopped by /stop"}
-    if w:
-        ok2, last2, _ = guard.verdict
-        if not ok2:   # the view changed during the warm-up: re-decide, never move on a bad verdict
-            send_motor()
-            print(f"[guard] refused forward move after warm-up: {json.dumps(last2)}", flush=True)
-            r = _guard_result(last2, "start"); r["warmup_s"] = w
-            return r
-    with guard.lock:
-        guard.move_id += 1
-        mid = guard.move_id
-        guard.trip = None
-        guard.forward_until = time.monotonic() + duration + 0.3
-    start_info = info
-    t0 = time.monotonic()
-    tripped = None
-    aborted = False
-    for i in range(n):
+    guard.active_ly = ly
+    try:
+        ok, info = guard.wait_ready(GUARD_START_WAIT_S)
         if _stop_count != stop0:
-            aborted = True
-            break
+            send_motor()
+            return {"ok": False, "stopped": True, "moved_s": 0.0, "reason": "stopped by /stop"}
+        if not ok:
+            send_motor()
+            print(f"[guard] refused forward move: {json.dumps(info)}", flush=True)
+            return _guard_result(info, "start")
+        w = warmup_if_idle()
+        if _stop_count != stop0:
+            send_motor()
+            return {"ok": False, "stopped": True, "moved_s": 0.0, "warmup_s": w, "reason": "stopped by /stop"}
+        if w:
+            ok2, last2, _ = guard.verdict
+            if not ok2:   # the view changed during the warm-up: re-decide, never move on a bad verdict
+                send_motor()
+                print(f"[guard] refused forward move after warm-up: {json.dumps(last2)}", flush=True)
+                r = _guard_result(last2, "start"); r["warmup_s"] = w
+                return r
         with guard.lock:
-            tr = guard.trip
-            if tr is not None and tr.get("move_id") == mid:
-                tripped = tr
+            guard.move_id += 1
+            mid = guard.move_id
+            guard.trip = None
+            guard.forward_until = time.monotonic() + duration + 0.3
+        start_info = info
+        t0 = time.monotonic()
+        t0_wall = time.time()
+        tripped = None
+        aborted = False
+        stalled = None
+        for i in range(n):
+            if _stop_count != stop0:
+                aborted = True
                 break
-            send_motor(ly=ly, rx=rx)
-        _sleep_until(t0 + (i + 1) * MOTOR_FRAME_S)
-    with guard.lock:
-        if guard.move_id == mid:
-            guard.forward_until = 0.0
-        send_motor()
+            stalled = _check_electrical_stall(t0_wall, time.monotonic() - t0)
+            if stalled is not None:
+                break
+            with guard.lock:
+                tr = guard.trip
+                if tr is not None and tr.get("move_id") == mid:
+                    tripped = tr
+                    break
+                send_motor(ly=ly, rx=rx)
+            _sleep_until(t0 + (i + 1) * MOTOR_FRAME_S)
+        with guard.lock:
+            if guard.move_id == mid:
+                guard.forward_until = 0.0
+            send_motor()
+    finally:
+        guard.active_ly = None
     moved = time.monotonic() - t0
     if aborted:
         return {"ok": False, "stopped": True, "moved_s": round(moved, 2), "warmup_s": w,
                 "reason": "stopped by /stop"}
+    if stalled is not None:
+        stalled["warmup_s"] = w
+        print(f"[stall] STOP: {json.dumps(stalled)}", flush=True)
+        return stalled
     if tripped is not None:
         r = _guard_result(tripped, "moving", moved); r["warmup_s"] = w
         return r
@@ -2430,6 +2524,10 @@ def _turn_video_on():
             pass
     if not bridge.video_ready():
         bridge.set_video(True)
+        # Allow ffmpeg/MediaMTX up to 2.5 s to publish the first IDR frame after Tier-1 idle wake
+        t_end = time.monotonic() + 2.5
+        while not bridge.video_ready() and time.monotonic() < t_end:
+            time.sleep(0.1)
     return bridge.video_ready()
 
 
@@ -2597,6 +2695,7 @@ def drive(m: Move, request: Request):
         return refusal
     if guard is not None and m.ly > 0:
         # forward: only on a fresh good depth verdict; the guard thread stops it mid-way
+        guard.active_ly = m.ly
         t_call = time.monotonic()
         guard.want(1.0)
         v = guard.fresh_verdict(t_call - 0.15)
@@ -2654,6 +2753,8 @@ def _drive_watchdog():
         time.sleep(0.02)
         if _last_drive and (time.monotonic() - _last_drive) > 0.35:
             _last_drive = 0.0
+            if guard is not None:
+                guard.active_ly = None
             try:
                 with cmdlog.origin("watchdog"):
                     for _ in range(4):
