@@ -254,6 +254,7 @@ class Bridge:
         self.last_task_ack = None
         self.file_server_info = None
         self.video_enabled = True
+        self.audio_enabled = True
         self.video_quality = None
         self.video_quality_updated = 0.0
         self._video_last_use = time.monotonic()
@@ -262,6 +263,7 @@ class Bridge:
         self._idle_power_save = False       # True when Tier-1 idle turned IR LEDs + eyes off
         self._saved_night_vision = None
         self._saved_eyes = None
+        self._saved_audio_enabled = None
         self._published_frame_count = 0
         self._last_published_frame = 0.0
         self._video_start_publish_count = -1
@@ -344,20 +346,21 @@ class Bridge:
     def _ps_state_path(self):
         return os.path.join(EBO_DIR, "power_save_saved.json")
 
-    def _enter_video_power_save(self):
+    def _enter_video_power_save(self, force: bool = False):
         if getattr(self, "_idle_power_save", False) or not getattr(self, "connected", False) or getattr(self, "paused", False):
             return
         if not hasattr(self, "parameters"):
             return
         ir_off = os.environ.get("EBO_IDLE_IR_OFF", "1") != "0"
         eyes_off = os.environ.get("EBO_IDLE_EYES_OFF", "1") != "0"
+        audio_off = os.environ.get("EBO_IDLE_AUDIO_OFF", "0").strip().lower() in ("1", "true", "yes", "on")
         saved = {}
         if ir_off:
             cur_nv = self.parameters.get("video-night_vision", 0.0)
             if getattr(self, "_saved_night_vision", None) is None:
                 self._saved_night_vision = float(cur_nv)
             saved["video-night_vision"] = self._saved_night_vision
-            if abs(float(cur_nv) - 1.0) > 0.01:
+            if force or abs(float(cur_nv) - 1.0) > 0.01:
                 try:
                     self.send_rdt(MAVLINK.param_set("video", "night_vision", 1.0,
                                                     PARAMETERS["video-night_vision"]["type"]))
@@ -368,10 +371,19 @@ class Bridge:
             if getattr(self, "_saved_eyes", None) is None:
                 self._saved_eyes = float(cur_eyes)
             saved["display-enable"] = self._saved_eyes
-            if abs(float(cur_eyes) - 0.0) > 0.01:
+            if force or abs(float(cur_eyes) - 0.0) > 0.01:
                 try:
                     self.send_rdt(MAVLINK.param_set("display", "enable", 0.0,
                                                     PARAMETERS["display-enable"]["type"]))
+                except Exception:
+                    pass
+        if audio_off:
+            cur_audio = bool(getattr(self, "audio_enabled", True))
+            if getattr(self, "_saved_audio_enabled", None) is None:
+                self._saved_audio_enabled = cur_audio
+            if force or cur_audio:
+                try:
+                    self.set_audio(False)
                 except Exception:
                     pass
         if saved:
@@ -408,6 +420,7 @@ class Bridge:
         if not getattr(self, "connected", False) or getattr(self, "paused", False) or not proc or proc.poll() is not None:
             self._saved_night_vision = None
             self._saved_eyes = None
+            self._saved_audio_enabled = None
             return
         if getattr(self, "_saved_night_vision", None) is not None:
             try:
@@ -423,6 +436,13 @@ class Bridge:
             except Exception:
                 pass
             self._saved_eyes = None
+        if getattr(self, "_saved_audio_enabled", None) is not None:
+            if self._saved_audio_enabled:
+                try:
+                    self.set_audio(True)
+                except Exception:
+                    pass
+            self._saved_audio_enabled = None
         try:
             if os.path.exists(self._ps_state_path()):
                 os.unlink(self._ps_state_path())
@@ -582,13 +602,23 @@ class Bridge:
         for line in iter(proc.stderr.readline, b""):
             s = line.decode(errors="replace").rstrip()
             print("[bridge]", s, flush=True)
-            if "connected" in s:
+            if "session lost" in s or "IOTC connect" in s:
+                self.connected = False
+            if "connected" in s and "disconnected" not in s:
                 self.connected = True
                 if self.video_enabled:
                     self._restore_leftover_power_save()
+                    if not getattr(self, "audio_enabled", True):
+                        try: self.send_ioctl(0x0301, bytes(8))
+                        except Exception: pass
                 else:
                     try: self.send_ioctl(0x02ff, bytes(8))
                     except Exception: pass
+                    self._idle_power_save = False
+                    self._enter_video_power_save(force=True)
+                    if not getattr(self, "audio_enabled", True) and os.environ.get("EBO_IDLE_AUDIO_OFF", "0").strip().lower() not in ("1", "true", "yes", "on"):
+                        try: self.send_ioctl(0x0301, bytes(8))
+                        except Exception: pass
                 if not self._initial_refresh_started:
                     self._initial_refresh_started = True
                     threading.Thread(target=self.refresh_parameters, daemon=True).start()
@@ -900,6 +930,11 @@ class Bridge:
                     return False
                 self._state_condition.wait(remaining)
             return True
+
+    def set_audio(self, enabled: bool):
+        self.send_ioctl(0x0300 if enabled else 0x0301, bytes(8))
+        self.audio_enabled = bool(enabled)
+        return self.audio_enabled
 
     def set_video_quality(self, level: str):
         level = str(level).strip().lower()
@@ -1710,9 +1745,12 @@ class DockWatch:
         self.last_event_stop = None
         self.next_attempt = 0    # recovery attempt number for the next start() (0 = user dock)
 
-    def fetch(self):
-        """One /depth/live poll -> its reading dict (or None)."""
-        with self.op.open(urllib.request.Request(self.url, headers=self.hdr), timeout=0.5) as r:
+    def fetch(self, hold: bool = True):
+        """One /depth/live poll -> its reading dict (or None). hold=False avoids waking/holding live depth."""
+        url = self.url
+        if not hold:
+            url = f"{url}{'&' if '?' in url else '?'}hold=0"
+        with self.op.open(urllib.request.Request(url, headers=self.hdr), timeout=0.5) as r:
             return json.loads(r.read()).get("reading")
 
     def start(self, client="-", prewake=None, stop_m=None, final_approach=False):
@@ -1848,6 +1886,7 @@ class DockWatch:
                 except Exception as e:
                     print(f"[dockwatch] closed-loop turn fallback ({e})", flush=True)
                 finally:
+                    bridge.release_video_lease("turn")
                     _turn_lock.release()
             r_m = do_move(0.0, fallback_rx, fallback_s)
             return {**r_m, "method": "timed_fallback"}
@@ -2156,6 +2195,7 @@ def info():
         "video_enabled": bridge.video_enabled if bridge else False,
         "video_ready": bridge.video_ready() if bridge else False,
         "video_quality": bridge.video_quality if bridge else None,
+        "audio_enabled": getattr(bridge, "audio_enabled", True) if bridge else False,
         "audio": ({"codec": f"0x{bridge.audio_codec:02x}", "flags": f"0x{bridge.audio_flags:02x}",
                    "count": bridge.audio_count, "active": now - bridge.last_audio < 2.0,
                    "last_received": bridge.last_audio}
@@ -2299,7 +2339,17 @@ def video(state: str):
         raise HTTPException(status_code=504, detail="video enabled but no publishable frame arrived before timeout")
     return {"ok": True, "video_enabled": bridge.video_enabled,
             "video_ready": bridge.video_ready(), "video_power_save": getattr(bridge, "_idle_power_save", False),
-            "audio_preserved": True, "talkback_preserved": True}
+            "audio_preserved": bool(getattr(bridge, "audio_enabled", True)), "talkback_preserved": True}
+
+
+@app.post("/audio/{state}")
+def audio(state: str):
+    if state not in ("start", "stop"):
+        raise HTTPException(status_code=400, detail="state must be start or stop")
+    enabled = state == "start"
+    bridge.set_audio(enabled)
+    return {"ok": True, "audio_enabled": bridge.audio_enabled,
+            "ioctrl": hex(0x0300 if enabled else 0x0301)}
 
 
 @app.get("/video/quality")
@@ -2538,22 +2588,21 @@ class Turn(BaseModel):
 
 
 def _turn_depth():
-    """Depth-sector ranges of the view the robot is standing in (for /turn's parallax correction):
-    [[deg (neg = left), metres (safety scale undone), kind], ...] from a /depth/live reading that is
-    at most 1.5 s old; None if depth is not available (then /turn measures without correction)."""
+    """Opportunistic depth-sector ranges of the current view (for /turn's parallax correction):
+    [[deg (neg = left), metres (safety scale undone), kind], ...] from an already-warm /depth/live
+    reading at most 1.5 s old; returns None immediately when depth is idle without waking GPU depth
+    or pinning a video lease."""
     if dockwatch is None:
         return None
-    need, deadline = time.time() - 1.5, time.time() + 3.0
-    while time.time() < deadline:
-        try:
-            rd = dockwatch.fetch()
-        except Exception:
-            rd = None
-        if rd and rd.get("sectors") and float(rd.get("frame_t") or 0) >= need:
-            ss = float(rd.get("safety_scale") or 1.0) or 1.0
-            return [[float(x[0]), float(x[1]) / ss, x[2] if len(x) > 2 else "obstacle"]
-                    for x in rd["sectors"] if x and x[1] is not None]
-        time.sleep(0.2)
+    need = time.time() - 1.5
+    try:
+        rd = dockwatch.fetch(hold=False)
+    except Exception:
+        return None
+    if rd and rd.get("sectors") and float(rd.get("frame_t") or 0) >= need:
+        ss = float(rd.get("safety_scale") or 1.0) or 1.0
+        return [[float(x[0]), float(x[1]) / ss, x[2] if len(x) > 2 else "obstacle"]
+                for x in rd["sectors"] if x and x[1] is not None]
     return None
 
 
@@ -2652,6 +2701,7 @@ def goto(g: GotoReq, request: Request):
                                          ebo_turn.load_config(), log=lambda m: print(m, flush=True),
                                          depth=_turn_depth, stopped=lambda: _stop_count != stop0)
         finally:
+            bridge.release_video_lease("turn")
             _turn_lock.release()
         if not turn_res.get("ok"):
             return with_dockwatch_notice({"ok": False, "phase": "turn", "reason": turn_res.get("reason"),

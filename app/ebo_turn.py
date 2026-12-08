@@ -365,7 +365,6 @@ def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=
                 return result(False, f"pulse turned the wrong way ({deg:+.1f} deg) - stopped")
         total += deg
         ref_id = st["id"]
-        ref_sec = sectors_now()
         if abs(total) <= cfg["direct_max_deg"]:
             # while the start view still overlaps, measure the TOTAL directly against the first frame:
             # no accumulated error from earlier pulses (nor from a chained / nominal one)
@@ -397,6 +396,8 @@ def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=
             nom[k2][side] = round(0.5 * nom[k2][side] + 0.5 * mag, 1)
             if k2 == "blip":
                 bmin[side] = min(bmin[side], mag)
+        if abs(target - total) > tol and (n + 1) < max_pulses:
+            ref_sec = sectors_now()
     rem = target - total
     return result(abs(rem) <= tol, "within tolerance" if abs(rem) <= tol else f"max_pulses ({max_pulses}) reached")
 
@@ -405,7 +406,7 @@ class VisionClient:
     """Runs tools/ebo_turn_vision.py --serve in a Python that has numpy + OpenCV; JSON lines over a pipe.
     Started on first use, stopped after `idle_s` without requests."""
 
-    def __init__(self, python, script, url, lens, pitch_deg, idle_s=60.0):
+    def __init__(self, python, script, url, lens, pitch_deg, idle_s=25.0):
         self.cmd = [python, script, "--serve"]
         self.url, self.lens, self.pitch = url, lens, pitch_deg
         self.idle_s = idle_s
