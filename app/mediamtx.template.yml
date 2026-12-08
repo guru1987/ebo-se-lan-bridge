@@ -2,7 +2,7 @@
 # Serves the robot video as RTSP (:8554), WebRTC (:8889) and HLS (:8888), all behind auth.
 logLevel: error
 hlsVariant: lowLatency
-hlsAlwaysRemux: yes
+hlsAlwaysRemux: no
 
 # The local ffmpeg publisher is anonymous only from loopback, so its credentials never
 # appear in process arguments. Remote readers still require the generated account.

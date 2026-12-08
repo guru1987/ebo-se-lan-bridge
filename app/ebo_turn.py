@@ -32,7 +32,7 @@ DEFAULTS = {
     # right 0.20s=+14.7 deg, 0.30s=+50.6 deg; left 0.14s=-5.4 deg, 0.20s=-29.2 deg, 0.30s=-55.8 deg.
     "rx": 1.0,
     # pulse seconds per kind and side; nominal |deg| they usually give (adapted during a run)
-    "dur": {"blip": {"right": 0.20, "left": 0.17}, "full": {"right": 0.30, "left": 0.30}},
+    "dur": {"blip": {"right": 0.18, "left": 0.15}, "full": {"right": 0.30, "left": 0.30}},
     "nominal": {"blip": {"right": 15.0, "left": 16.0}, "full": {"right": 50.0, "left": 56.0}},
     "blip_min": {"right": 6.0, "left": 5.0},   # smallest blip seen (deg); a blip is only tried if
                                                # some outcome could land within the tolerance
@@ -40,8 +40,10 @@ DEFAULTS = {
     "blip_step": 0.02,          # a lost blip (< lost_deg) lengthens that side's blip by this much,
                                 # a blip that became a full turn shortens it by this much
     "blip_max": 0.26,
-    "blip_min_dur": 0.14,       # 2026-12-02: below 0.14 s at rx=1.0 gives ~0 deg right / -5 deg left
+    "blip_min_dur": 0.12,       # allow shortening down to 0.12 s when battery is high / floor is slick
     "lost_deg": 2.0,
+    "stall_pulses": {"full": 2, "blip": 3},   # consecutive <lost_deg pulses -> abort immediately ("stalled")
+    "max_flips": 2,             # max left/right overshoot reversals before stopping oscillation
     "settle_s": 0.45,           # legacy fixed wait (settle_mode "still" only)
     "still_wait_s": 3.0,
     # settle detection (live 2026-10-04: the robot stream lags 0.3-1.5 s after a wake, so a fixed wait
@@ -225,11 +227,16 @@ def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=
     bmin = dict(cfg["blip_min"])
     dur = json.loads(json.dumps(cfg["dur"]))
     pulses, total, uncertain = [], 0.0, False
+    prev_side, flips, consec_lost = None, 0, 0
+    stalled = False
 
     def result(ok, reason):
-        return {"ok": bool(ok), "target_deg": target, "turned_deg": round(total, 1),
-                "error_deg": round(total - target, 1), "tol_deg": tol, "pulses": pulses,
-                "uncertain": uncertain, "reason": reason, "blip_dur": dict(dur["blip"])}
+        out = {"ok": bool(ok), "target_deg": target, "turned_deg": round(total, 1),
+               "error_deg": round(total - target, 1), "tol_deg": tol, "pulses": pulses,
+               "uncertain": uncertain, "reason": reason, "blip_dur": dict(dur["blip"])}
+        if stalled:
+            out["stalled"] = True
+        return out
 
     ref = vision.still(time.monotonic(), cfg["start_wait_s"], cfg["start_still_s"], cfg["start_still_n"])
     if not ref.get("ok"):
@@ -254,12 +261,22 @@ def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=
             return result(True, "within tolerance")
         side = "right" if rem > 0 else "left"
         sign = 1 if rem > 0 else -1
+        if prev_side is not None and side != prev_side:
+            flips += 1
         kind = "full" if abs(rem) >= cfg["full_min_frac"] * nom["full"][side] else "blip"
         expect = nom[kind][side]
+        max_flips = int(cfg.get("max_flips", 2))
+        if flips > max_flips:
+            return result(False, f"oscillation damped after {max_flips} reversals (rem {rem:+.1f} deg)")
+        if flips >= 1 and kind == "blip" and abs(rem) < 0.45 * nom["blip"][side]:
+            return result(False, f"best achievable without oscillation (rem {rem:+.1f} deg, blip ~{nom['blip'][side]:.0f} deg)")
         if kind == "blip" and abs(rem) + tol < bmin[side]:
             # even the smallest blip seen would overshoot beyond the tolerance
             return result(False, f"cannot refine further (smallest {side} pulse ~{bmin[side]:.0f} deg)")
         secs = dur[kind][side]
+        if flips >= 1 and kind == "blip":
+            secs = max(cfg["blip_min_dur"], round(secs - cfg["blip_step"], 3))
+        prev_side = side
         t_start = time.monotonic()
         ok, info, t_end = pulse(sign * cfg["rx"], secs)
         if stopped and stopped():
@@ -359,13 +376,20 @@ def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=
                 p["total_direct_deg"] = round(total, 1)
                 uncertain = False
         mag = abs(deg)
-        if mag < cfg["lost_deg"]:
+        if mag < cfg["lost_deg"] and method != "nominal":
+            consec_lost += 1
             if kind == "blip":
                 dur["blip"][side] = min(cfg["blip_max"], round(dur["blip"][side] + cfg["blip_step"], 3))
-        elif kind == "blip" and method != "nominal" and \
-                mag >= 0.5 * (nom["blip"][side] + nom["full"][side]):
-            # the blip came out as a full turn (coin-flip region): next blip on this side shorter
-            dur["blip"][side] = max(cfg["blip_min_dur"], round(dur["blip"][side] - cfg["blip_step"], 3))
+            stall_lim = int((cfg.get("stall_pulses") or {}).get(kind, 3 if kind == "blip" else 2))
+            if stall_lim > 0 and consec_lost >= stall_lim:
+                stalled = True
+                return result(False, f"stalled: {consec_lost} consecutive {kind} pulses gave <{cfg['lost_deg']:.0f} deg")
+        else:
+            consec_lost = 0
+            if kind == "blip" and method != "nominal" and \
+                    mag >= 0.5 * (nom["blip"][side] + nom["full"][side]):
+                # the blip came out as a full turn (coin-flip region): next blip on this side shorter
+                dur["blip"][side] = max(cfg["blip_min_dur"], round(dur["blip"][side] - cfg["blip_step"], 3))
         if mag >= cfg["lost_deg"] and method != "nominal":
             # learn what this run's pulses really do (a blip that became a full turn says nothing
             # about blips: classify by size)
