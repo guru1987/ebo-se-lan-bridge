@@ -1190,6 +1190,9 @@ GUARD_PROGRESSIVE = os.environ.get("EBO_GUARD_PROGRESSIVE", "1") != "0"
 STALL_GUARD_ENABLED = os.environ.get("EBO_STALL_GUARD", "1") != "0"
 STALL_MIN_LY = 0.45
 STALL_WARMUP_S = 0.75
+STALL_MIN_RX = 0.50
+STALL_TURN_DELTA_A = float(os.environ.get("EBO_STALL_TURN_DELTA_A", "0.35"))
+STALL_TURN_WARMUP_S = float(os.environ.get("EBO_STALL_TURN_WARMUP_S", "0.25"))
 
 
 def progressive_stop_free_m(base_stop_m: float, ly: float | None = None) -> float:
@@ -1533,10 +1536,18 @@ def _do_move_core(ly: float, rx: float, duration: float = 0.4):
     stop0 = _stop_count   # F54 #10: global /stop aborts any active move on the next 20 ms frame
     n = motor_frame_count(duration)
 
-    # ΔI(ly, rx) electrical stall guard: threshold accounts for curved-arc outer tread effort,
-    # and baseline is sampled right before sending motor commands (AFTER guard.wait_ready() so
-    # waking IR LEDs +0.29 A and eyes never corrupt stall_base_i).
-    stall_thr_a = stall_delta_threshold_a(ly, rx) if (STALL_GUARD_ENABLED and abs(ly) >= STALL_MIN_LY) else None
+    # ΔI(ly, rx) electrical stall guard: threshold accounts for curved-arc outer tread effort
+    # and pure in-place turns (rx >= STALL_MIN_RX), and baseline is sampled right before sending
+    # motor commands (AFTER guard.wait_ready() so waking IR LEDs +0.29 A never corrupt stall_base_i).
+    if STALL_GUARD_ENABLED and abs(ly) >= STALL_MIN_LY:
+        stall_thr_a = stall_delta_threshold_a(ly, rx)
+        stall_warmup_s = STALL_WARMUP_S
+    elif STALL_GUARD_ENABLED and abs(rx) >= STALL_MIN_RX:
+        stall_thr_a = STALL_TURN_DELTA_A
+        stall_warmup_s = STALL_TURN_WARMUP_S
+    else:
+        stall_thr_a = None
+        stall_warmup_s = STALL_WARMUP_S
 
     def _sample_stall_baseline():
         if stall_thr_a is None:
@@ -1546,13 +1557,17 @@ def _do_move_core(ly: float, rx: float, duration: float = 0.4):
             return abs(bs0[0])
         return None
 
-    def _check_electrical_stall(stall_base_i, t_wall_start: float, elapsed_s: float):
-        if stall_base_i is None or stall_thr_a is None or elapsed_s < STALL_WARMUP_S:
+    def _check_electrical_stall(stall_base_i, t_wall_start: float, elapsed_s: float, peak_state: dict):
+        if stall_base_i is None or stall_thr_a is None:
             return None
         bs = _live_battery_sample()
-        if bs is None or bs[2] != 0 or bs[1] <= t_wall_start + 0.15:
+        if bs is None or bs[2] != 0 or bs[1] <= t_wall_start + 0.10:
             return None
         delta_i = abs(bs[0]) - stall_base_i
+        if peak_state["delta"] is None or delta_i > peak_state["delta"]:
+            peak_state["delta"] = delta_i
+        if elapsed_s < stall_warmup_s or bs[1] <= t_wall_start + 0.15:
+            return None
         if delta_i >= stall_thr_a:
             return {
                 "ok": False, "stopped_by_stall": True, "phase": "moving",
@@ -1566,6 +1581,7 @@ def _do_move_core(ly: float, rx: float, duration: float = 0.4):
     if guard is None or ly <= 0:
         w = warmup_if_idle()
         stall_base_i = _sample_stall_baseline()
+        peak_state = {"delta": None}
         t0 = time.monotonic()
         t0_wall = time.time()
         aborted = False
@@ -1574,17 +1590,22 @@ def _do_move_core(ly: float, rx: float, duration: float = 0.4):
             if _stop_count != stop0:
                 aborted = True
                 break
-            stalled = _check_electrical_stall(stall_base_i, t0_wall, time.monotonic() - t0)
+            stalled = _check_electrical_stall(stall_base_i, t0_wall, time.monotonic() - t0, peak_state)
             if stalled is not None:
                 break
             send_motor(ly=ly, rx=rx)
             _sleep_until(t0 + (i + 1) * MOTOR_FRAME_S)
         send_motor()
+        if not aborted and stalled is None:
+            stalled = _check_electrical_stall(stall_base_i, t0_wall, time.monotonic() - t0, peak_state)
         if stalled is not None:
             stalled["warmup_s"] = w
             print(f"[stall] STOP: {json.dumps(stalled)}", flush=True)
             return stalled
         out = {"ok": not aborted, "warmup_s": w, "moved_s": round(time.monotonic() - t0, 3)}
+        if peak_state["delta"] is not None and stall_base_i is not None:
+            out["delta_current_a"] = round(peak_state["delta"], 3)
+            out["baseline_current_a"] = round(-stall_base_i, 3)
         if aborted:
             out["stopped"] = True
             out["reason"] = "stopped by /stop"
@@ -1619,6 +1640,7 @@ def _do_move_core(ly: float, rx: float, duration: float = 0.4):
             guard.forward_until = time.monotonic() + duration + 0.3
         start_info = info
         stall_base_i = _sample_stall_baseline()
+        peak_state = {"delta": None}
         t0 = time.monotonic()
         t0_wall = time.time()
         tripped = None
@@ -1628,7 +1650,7 @@ def _do_move_core(ly: float, rx: float, duration: float = 0.4):
             if _stop_count != stop0:
                 aborted = True
                 break
-            stalled = _check_electrical_stall(stall_base_i, t0_wall, time.monotonic() - t0)
+            stalled = _check_electrical_stall(stall_base_i, t0_wall, time.monotonic() - t0, peak_state)
             if stalled is not None:
                 break
             with guard.lock:
@@ -1642,6 +1664,8 @@ def _do_move_core(ly: float, rx: float, duration: float = 0.4):
             if guard.move_id == mid:
                 guard.forward_until = 0.0
             send_motor()
+        if not aborted and stalled is None and tripped is None:
+            stalled = _check_electrical_stall(stall_base_i, t0_wall, time.monotonic() - t0, peak_state)
     finally:
         guard.active_ly = None
     moved = time.monotonic() - t0
@@ -1660,7 +1684,11 @@ def _do_move_core(ly: float, rx: float, duration: float = 0.4):
          "free_ahead_m_end": last.get("free_ahead_m"), "stop_free_m": last.get("stop_free_m")}
     if start_info.get("woke"):
         g.update(woke=True, waited_s=start_info.get("waited_s"))
-    return {"ok": True, "moved_s": round(moved, 2), "warmup_s": w, "guard": g}
+    out_ok = {"ok": True, "moved_s": round(moved, 2), "warmup_s": w, "guard": g}
+    if peak_state["delta"] is not None and stall_base_i is not None:
+        out_ok["delta_current_a"] = round(peak_state["delta"], 3)
+        out_ok["baseline_current_a"] = round(-stall_base_i, 3)
+    return out_ok
 
 
 # ---- undock: a real straight-forward move off the charging dock ----
@@ -1957,14 +1985,19 @@ class DockWatch:
                     if _turn_video_on():
                         r_t = ebo_turn.run_turn(
                             float(deg), 12.0, 12, _turn_pulse, turn_vision(),
-                            ebo_turn.load_config(), log=lambda m: print(m, flush=True),
-                            depth=_turn_depth, stopped=lambda: gone() or _stop_count != stop0)
+                            _turn_config(), log=lambda m: print(m, flush=True),
+                            depth=_turn_depth, depth_meta=_turn_depth_last_meta,
+                            stopped=lambda: gone() or _stop_count != stop0)
                         return {"ok": bool(r_t.get("ok")), "turned_deg": r_t.get("turned_deg"),
-                                "method": "closed_loop", "reason": r_t.get("reason")}
+                                "method": r_t.get("method") or "closed_loop",
+                                "blank_wall_fallback": bool(r_t.get("blank_wall_fallback")),
+                                "reason": r_t.get("reason")}
                 except Exception as e:
                     print(f"[dockwatch] closed-loop turn fallback ({e})", flush=True)
                 finally:
-                    bridge.release_video_lease("turn")
+                    _turn_depth_tls.last_rd = None
+                    if bridge is not None and hasattr(bridge, "release_video_lease"):
+                        bridge.release_video_lease("turn")
                     _turn_lock.release()
             r_m = do_move(0.0, fallback_rx, fallback_s)
             return {**r_m, "method": "timed_fallback"}
@@ -2284,6 +2317,266 @@ async def hls(path: str, request: Request):
             r.close()
     return StreamingResponse(gen(), media_type=r.headers.get("Content-Type", "application/octet-stream"))
 
+# ---- Optional arena-tracker auto-calibration closed loop (silent no-op if offline) ----
+ARENA_TRACKER_URL_DEFAULT = "http://127.0.0.1:8042"
+ARENA_TRACKER_TIMEOUT_S = float(os.environ.get("EBO_ARENA_TRACKER_TIMEOUT_S", "0.20"))
+ARENA_CALIB_CACHE_S = float(os.environ.get("EBO_ARENA_CALIB_CACHE_S", "60.0"))
+ARENA_CALIB_SCALE_MIN = 0.75
+ARENA_CALIB_SCALE_MAX = 1.35
+ARENA_CALIB_MIN_SAMPLES = 3
+ARENA_CALIB_RECORD = os.environ.get("EBO_ARENA_CALIB_RECORD", "1").strip().lower() not in (
+    "0", "false", "off", "no",
+)
+
+
+def _normalize_tracker_url(raw: str | None) -> str:
+    val = ("" if raw is None else str(raw)).strip().rstrip("/")
+    if val.lower() in ("", "0", "off", "false", "no", "none"):
+        return ""
+    return val
+
+
+def parse_arena_calib_summary(
+    summary,
+    min_samples: int = ARENA_CALIB_MIN_SAMPLES,
+    scale_min: float = ARENA_CALIB_SCALE_MIN,
+    scale_max: float = ARENA_CALIB_SCALE_MAX,
+) -> dict:
+    """Extract clamped turn_scale and dist_scale for robots.ebo from arena-tracker /calib/summary.
+    Requires >= min_samples valid samples and finite positive scale; clamps strictly to [0.75, 1.35]."""
+    out = {
+        "turn_scale": 1.0, "turn_samples": 0, "turn_calibrated": False,
+        "dist_scale": 1.0, "dist_samples": 0, "dist_calibrated": False,
+    }
+    if not isinstance(summary, dict):
+        return out
+    robots = summary.get("robots")
+    if not isinstance(robots, dict):
+        return out
+    ebo = robots.get("ebo")
+    if not isinstance(ebo, dict):
+        return out
+
+    def _valid_scale(val):
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            f = float(val)
+            if math.isfinite(f) and f > 0.0:
+                return max(scale_min, min(scale_max, f))
+        return None
+
+    by_action = ebo.get("by_action")
+    if isinstance(by_action, dict):
+        turn_entry = by_action.get("turn") if isinstance(by_action.get("turn"), dict) else {}
+        turn_n = int(turn_entry.get("count") or 0)
+        raw_ts = turn_entry.get("turn_scale")
+        if raw_ts is None and turn_n >= min_samples:
+            raw_ts = ebo.get("turn_scale")
+
+        fwd_entry = by_action.get("forward") if isinstance(by_action.get("forward"), dict) else {}
+        dist_n = int(fwd_entry.get("count") or 0)
+        raw_ds = fwd_entry.get("dist_scale")
+        if raw_ds is None and dist_n >= min_samples:
+            raw_ds = ebo.get("dist_scale")
+    else:
+        turn_n = int(ebo.get("turn_count") if ebo.get("turn_count") is not None else (ebo.get("sample_count") or 0))
+        raw_ts = ebo.get("turn_scale")
+        dist_n = int(ebo.get("dist_count") if ebo.get("dist_count") is not None else (ebo.get("sample_count") or 0))
+        raw_ds = ebo.get("dist_scale")
+
+    out["turn_samples"] = max(0, turn_n)
+    out["dist_samples"] = max(0, dist_n)
+    ts = _valid_scale(raw_ts)
+    if ts is not None and out["turn_samples"] >= min_samples:
+        out["turn_scale"] = round(ts, 4)
+        out["turn_calibrated"] = True
+    ds = _valid_scale(raw_ds)
+    if ds is not None and out["dist_samples"] >= min_samples:
+        out["dist_scale"] = round(ds, 4)
+        out["dist_calibrated"] = True
+    return out
+
+
+class ArenaCalibClient:
+    """Lightweight optional client for arena-tracker /calib/summary, /calib/start, /calib/finish.
+    Cached up to cache_s (60 s) with fast 0.20 s timeout and silent offline backoff (<1 ms overhead)."""
+
+    def __init__(
+        self,
+        url: str | None = None,
+        timeout_s: float = ARENA_TRACKER_TIMEOUT_S,
+        cache_s: float = ARENA_CALIB_CACHE_S,
+        min_samples: int = ARENA_CALIB_MIN_SAMPLES,
+        scale_min: float = ARENA_CALIB_SCALE_MIN,
+        scale_max: float = ARENA_CALIB_SCALE_MAX,
+        record_enabled: bool = ARENA_CALIB_RECORD,
+        clock=time.monotonic,
+        opener=None,
+    ):
+        raw_url = os.environ.get("EBO_ARENA_TRACKER_URL", ARENA_TRACKER_URL_DEFAULT) if url is None else url
+        self.url = _normalize_tracker_url(raw_url)
+        self.timeout_s = max(0.05, float(timeout_s))
+        self.cache_s = max(1.0, float(cache_s))
+        self.min_samples = int(min_samples)
+        self.scale_min = float(scale_min)
+        self.scale_max = float(scale_max)
+        self.record_enabled = bool(record_enabled)
+        self._clock = clock
+        self._op = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self._lock = threading.Lock()
+        self._fetched_once = False
+        self._last_fetch_mono = 0.0
+        self._offline_until = 0.0
+        self._online = False
+        self._cached_summary = None
+        self._parsed = parse_arena_calib_summary(None, self.min_samples, self.scale_min, self.scale_max)
+
+    def reset_cache(self):
+        with self._lock:
+            self._fetched_once = False
+            self._last_fetch_mono = 0.0
+            self._offline_until = 0.0
+            self._online = False
+            self._cached_summary = None
+            self._parsed = parse_arena_calib_summary(None, self.min_samples, self.scale_min, self.scale_max)
+
+    def get_summary(self, force: bool = False):
+        if not self.url:
+            return None
+        now = self._clock()
+        with self._lock:
+            if not force and self._fetched_once and (now - self._last_fetch_mono) < self.cache_s:
+                return self._cached_summary
+        try:
+            req = urllib.request.Request(f"{self.url}/calib/summary", method="GET")
+            with self._op.open(req, timeout=self.timeout_s) as r:
+                data = json.loads(r.read())
+            parsed = parse_arena_calib_summary(data, self.min_samples, self.scale_min, self.scale_max)
+            t_done = self._clock()
+            with self._lock:
+                self._cached_summary = data
+                self._parsed = parsed
+                self._last_fetch_mono = t_done
+                self._fetched_once = True
+                self._online = True
+                self._offline_until = 0.0
+            return data
+        except Exception:
+            t_done = self._clock()
+            with self._lock:
+                self._last_fetch_mono = t_done
+                self._fetched_once = True
+                self._online = False
+                self._offline_until = t_done + self.cache_s
+            return self._cached_summary
+
+    def effective_deg_per_s(self, base_deg_per_s: float | None = None):
+        base = float(base_deg_per_s if base_deg_per_s is not None else ebo_turn.load_config()["deg_per_s"])
+        self.get_summary()
+        with self._lock:
+            p = dict(self._parsed)
+            online = self._online
+        eff = round(base * p["turn_scale"], 2)
+        meta = {**p, "enabled": bool(self.url), "online": online,
+                "base_deg_per_s": round(base, 2), "eff_deg_per_s": eff}
+        return eff, meta
+
+    def info(self) -> dict:
+        base = float(ebo_turn.load_config()["deg_per_s"])
+        self.get_summary()
+        with self._lock:
+            p = dict(self._parsed)
+            online = self._online
+            age_s = round(max(0.0, self._clock() - self._last_fetch_mono), 1) if self._fetched_once else None
+        return {
+            "enabled": bool(self.url),
+            "online": online,
+            "base_deg_per_s": round(base, 2),
+            "eff_deg_per_s": round(base * p["turn_scale"], 2),
+            "turn_scale": p["turn_scale"],
+            "turn_samples": p["turn_samples"],
+            "turn_calibrated": p["turn_calibrated"],
+            "dist_scale": p["dist_scale"],
+            "dist_samples": p["dist_samples"],
+            "dist_calibrated": p["dist_calibrated"],
+            "scale_bounds": [self.scale_min, self.scale_max],
+            "cache_s": self.cache_s,
+            "age_s": age_s,
+        }
+
+    def start_calib(self, action: str, cmd_dist_m: float = 0.0, cmd_deg: float = 0.0, meta: dict | None = None):
+        if not self.url or not self.record_enabled:
+            return None
+        now = self._clock()
+        with self._lock:
+            if self._offline_until > now:
+                return None
+        payload = json.dumps({
+            "robot": "ebo",
+            "action": str(action),
+            "cmd_dist_m": round(float(cmd_dist_m), 4),
+            "cmd_deg": round(float(cmd_deg), 2),
+            "meta": dict(meta or {}),
+        }).encode("utf-8")
+        try:
+            req = urllib.request.Request(
+                f"{self.url}/calib/start",
+                data=payload,
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with self._op.open(req, timeout=self.timeout_s) as r:
+                resp = json.loads(r.read())
+            with self._lock:
+                self._online = True
+                self._offline_until = 0.0
+            tok = resp.get("token") if isinstance(resp, dict) and resp.get("ok") else None
+            return str(tok) if tok else None
+        except Exception:
+            t_done = self._clock()
+            with self._lock:
+                self._online = False
+                self._offline_until = t_done + self.cache_s
+            return None
+
+    def finish_calib(self, token: str | None, async_send: bool = True) -> bool:
+        if not token or not self.url or not self.record_enabled:
+            return False
+        now = self._clock()
+        with self._lock:
+            if self._offline_until > now:
+                return False
+
+        def _send() -> bool:
+            payload = json.dumps({"token": str(token), "robot": "ebo"}).encode("utf-8")
+            try:
+                req = urllib.request.Request(
+                    f"{self.url}/calib/finish",
+                    data=payload,
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                )
+                with self._op.open(req, timeout=self.timeout_s) as r:
+                    r.read()
+                with self._lock:
+                    self._online = True
+                    self._offline_until = 0.0
+                return True
+            except Exception:
+                t_done = self._clock()
+                with self._lock:
+                    self._online = False
+                    self._offline_until = t_done + self.cache_s
+                return False
+
+        if async_send:
+            threading.Thread(target=_send, name="arena-calib-finish", daemon=True).start()
+            return True
+        return _send()
+
+
+arena_calib = ArenaCalibClient()
+
+
 @app.get("/info")
 def info():
     ip = lan_ip()
@@ -2312,6 +2605,7 @@ def info():
         "rtsp": f"rtsp://{ip}:8554/{RTSP_PATH}",
         "rtsp_audio": f"rtsp://{ip}:8554/{RTSP_AUDIO_PATH}",
         "dockwatch": dockwatch_brief(),
+        "calib": arena_calib.info(),
     })
 
 
@@ -2635,7 +2929,21 @@ def move(m: Move, request: Request):
     refusal = dock_refusal(m.ly, m.rx, request.client.host if request.client else "-", "move")
     if refusal is not None:
         return with_dockwatch_notice(refusal)
-    return with_dockwatch_notice(do_move(m.ly, m.rx, m.duration))
+    calib_tok = None
+    if (bridge is not None and getattr(bridge, "connected", False) and not getattr(bridge, "paused", False)
+            and m.ly > 0.20 and abs(m.rx) < 0.05 and m.duration >= 0.25):
+        cmd_dist_m = ebo_visual_servo.calibrated_speed_mps(m.ly) * float(m.duration)
+        if cmd_dist_m >= 0.03:
+            calib_tok = arena_calib.start_calib(
+                "forward",
+                cmd_dist_m=cmd_dist_m,
+                meta={"source": "ebo_bridge_move", "ly": m.ly, "duration": m.duration},
+            )
+    res = do_move(m.ly, m.rx, m.duration)
+    if (calib_tok and isinstance(res, dict) and res.get("ok")
+            and not res.get("stopped_by_guard") and not res.get("stopped_by_stall") and not res.get("stopped")):
+        arena_calib.finish_calib(calib_tok)
+    return with_dockwatch_notice(res)
 
 # ---- POST /turn: turn by a MEASURED angle (closed loop with the robot's own camera) ----
 # The firmware only knows a short "blip" or a full turn per pulse, so timing alone cannot hit an
@@ -2692,11 +3000,39 @@ class Turn(BaseModel):
     max_pulses: int = Field(default=10, ge=1, le=20)
 
 
+_turn_depth_tls = threading.local()
+
+
+def _turn_config():
+    """Load /turn config and apply cached arena-tracker auto-calibration turn_scale (clamped [0.75, 1.35])."""
+    cfg = ebo_turn.load_config()
+    eff_dps, calib_meta = arena_calib.effective_deg_per_s(cfg["deg_per_s"])
+    cfg["deg_per_s"] = eff_dps
+    cfg["_calib"] = calib_meta
+    return cfg
+
+
+def _turn_depth_last_meta():
+    """Blank-wall metadata (view_blocked, free_ahead_m) from the most recent non-holding _turn_depth() fetch."""
+    rd = getattr(_turn_depth_tls, "last_rd", None)
+    if not isinstance(rd, dict):
+        return None
+    out = {
+        "view_blocked": bool(rd.get("view_blocked") or rd.get("free_ahead_kind") == "blocked"),
+        "free_ahead_m": rd.get("free_ahead_m"),
+        "free_ahead_kind": rd.get("free_ahead_kind"),
+    }
+    if rd.get("std_luma") is not None:
+        out["std_luma"] = rd.get("std_luma")
+    return out
+
+
 def _turn_depth():
     """Opportunistic depth-sector ranges of the current view (for /turn's parallax correction):
     [[deg (neg = left), metres (safety scale undone), kind], ...] from an already-warm /depth/live
     reading at most 1.5 s old; returns None immediately when depth is idle without waking GPU depth
     or pinning a video lease."""
+    _turn_depth_tls.last_rd = None
     if dockwatch is None:
         return None
     need = time.time() - 1.5
@@ -2704,10 +3040,12 @@ def _turn_depth():
         rd = dockwatch.fetch(hold=False)
     except Exception:
         return None
-    if rd and rd.get("sectors") and float(rd.get("frame_t") or 0) >= need:
-        ss = float(rd.get("safety_scale") or 1.0) or 1.0
-        return [[float(x[0]), float(x[1]) / ss, x[2] if len(x) > 2 else "obstacle"]
-                for x in rd["sectors"] if x and x[1] is not None]
+    if rd and float(rd.get("frame_t") or 0) >= need:
+        _turn_depth_tls.last_rd = rd
+        if rd.get("sectors"):
+            ss = float(rd.get("safety_scale") or 1.0) or 1.0
+            return [[float(x[0]), float(x[1]) / ss, x[2] if len(x) > 2 else "obstacle"]
+                    for x in rd["sectors"] if x and x[1] is not None]
     return None
 
 
@@ -2717,27 +3055,44 @@ def turn(t: Turn, request: Request):
     refusal = dock_refusal(0.0, 1.0 if t.deg >= 0 else -1.0, client, "turn")
     if refusal is not None:
         return with_dockwatch_notice(refusal)
-    if bridge.paused:
+    if bridge is None or bridge.paused:
         return {"ok": False, "reason": "bridge paused (connection released)"}
+    if _servo_lock.locked():
+        return {"ok": False, "reason": "servo_approach is running"}
     if not _turn_lock.acquire(blocking=False):
         return {"ok": False, "reason": "another turn is running"}
+    calib_tok = None
     try:
         if not _turn_video_on():
             return {"ok": False, "reason": "robot video is not running"}
         stop0 = _stop_count
+        cfg = _turn_config()
+        if getattr(bridge, "connected", False) and abs(float(t.deg)) >= 5.0:
+            # arena-tracker heading is CCW-positive; EBO /turn +deg is CW right -> negate cmd_deg
+            calib_tok = arena_calib.start_calib(
+                "turn",
+                cmd_deg=-float(t.deg),
+                meta={"source": "ebo_bridge_turn", "target_deg": float(t.deg), "deg_per_s": cfg["deg_per_s"]},
+            )
         try:
             res = ebo_turn.run_turn(t.deg, t.tol, t.max_pulses, _turn_pulse, turn_vision(),
-                                    ebo_turn.load_config(), log=lambda m: print(m, flush=True),
-                                    depth=_turn_depth, stopped=lambda: _stop_count != stop0)
+                                    cfg, log=lambda m: print(m, flush=True),
+                                    depth=_turn_depth, depth_meta=_turn_depth_last_meta,
+                                    stopped=lambda: _stop_count != stop0)
         except ebo_turn.TurnError as e:
             send_motor()
             res = {"ok": False, "target_deg": t.deg, "turned_deg": None, "pulses": [],
                    "reason": f"vision: {e}"}
+        if calib_tok and isinstance(res, dict) and res.get("ok") and not res.get("stalled"):
+            arena_calib.finish_calib(calib_tok)
         print("[turn] " + json.dumps({k: res.get(k) for k in
-              ("ok", "target_deg", "turned_deg", "error_deg", "uncertain", "reason")}), flush=True)
+              ("ok", "target_deg", "turned_deg", "error_deg", "uncertain", "blank_wall_fallback", "method", "reason")}),
+              flush=True)
         return with_dockwatch_notice(res)
     finally:
-        bridge.release_video_lease("turn")
+        _turn_depth_tls.last_rd = None
+        if bridge is not None and hasattr(bridge, "release_video_lease"):
+            bridge.release_video_lease("turn")
         _turn_lock.release()
 
 
@@ -2803,10 +3158,13 @@ def goto(g: GotoReq, request: Request):
             if not _turn_video_on():
                 return {"ok": False, "reason": "robot video is not running", "target": target_info}
             turn_res = ebo_turn.run_turn(bearing, g.tol_deg, 10, _turn_pulse, turn_vision(),
-                                         ebo_turn.load_config(), log=lambda m: print(m, flush=True),
-                                         depth=_turn_depth, stopped=lambda: _stop_count != stop0)
+                                         _turn_config(), log=lambda m: print(m, flush=True),
+                                         depth=_turn_depth, depth_meta=_turn_depth_last_meta,
+                                         stopped=lambda: _stop_count != stop0)
         finally:
-            bridge.release_video_lease("turn")
+            _turn_depth_tls.last_rd = None
+            if bridge is not None and hasattr(bridge, "release_video_lease"):
+                bridge.release_video_lease("turn")
             _turn_lock.release()
         if not turn_res.get("ok"):
             return with_dockwatch_notice({"ok": False, "phase": "turn", "reason": turn_res.get("reason"),

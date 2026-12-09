@@ -34,6 +34,24 @@ DEFAULTS = {
     # pulse seconds per kind and side; nominal |deg| they usually give (adapted during a run)
     "dur": {"blip": {"right": 0.18, "left": 0.15}, "full": {"right": 0.30, "left": 0.30}},
     "nominal": {"blip": {"right": 15.0, "left": 16.0}, "full": {"right": 50.0, "left": 56.0}},
+    # Calibrated angular velocity (deg/s) at rx=±0.85..1.0 for adaptive single-pulse sizing and
+    # blank-wall timed fallback. Overridable via EBO_TURN_DEG_PER_S and refined by arena-tracker.
+    "deg_per_s": 125.0,
+    "adaptive_pulse": True,
+    "adaptive_min_dur": 0.15,
+    "adaptive_max_dur": 0.95,
+    "adaptive_min_rem_deg": 25.0,
+    # Blank-wall detection & calibrated timed fallback (immune to featureless white-wall stalls)
+    "blank_wall_ncc": 0.96,
+    "blank_wall_std_luma": 14.0,
+    "blank_wall_high_texture_std": 22.0,
+    "blank_wall_free_m": 0.25,
+    "blank_wall_rx": 0.85,
+    "blank_wall_min_dur": 0.15,
+    "blank_wall_max_dur": 1.2,
+    # Electrical stall awareness: distinguish real physical wheel jam (high ΔI) from blank wall
+    "stall_delta_a": 0.35,
+    "motor_spin_min_delta_a": 0.05,
     "blip_min": {"right": 6.0, "left": 5.0},   # smallest blip seen (deg); a blip is only tried if
                                                # some outcome could land within the tolerance
     "full_min_frac": 0.8,       # use a full pulse when remaining >= 0.8 x the side's nominal full turn
@@ -47,26 +65,23 @@ DEFAULTS = {
     "settle_s": 0.45,           # legacy fixed wait (settle_mode "still" only)
     "still_wait_s": 3.0,
     # settle detection (live 2026-10-04: the robot stream lags 0.3-1.5 s after a wake, so a fixed wait
-    # measured frames from BEFORE the motion and every pulse was counted one pulse late)
+    # measured frames from BEFORE the motion and every pulse was counted one pulse late).
+    # Tuned 2026-12-09: tighter settle windows keep ~2-3 s total turns while distinct_only +
+    # plausibility still reject pre-motion and frozen-stream frames.
     "settle_mode": "settle",    # "settle" (wait until the picture moved and is still again) | "still"
-    # live closure test 2026-10-04 (4 x 90 deg): a full pulse "settled" 0.50 s after END at +5.6 deg -
-    # leftover motion of the previous /turn plus a frozen stretch of the stream looked like a still
-    # picture before the real motion had arrived. Hence: longer minimum wait, longer stillness, only
-    # distinct new frames count, an implausibly small result keeps waiting, and the start frame must be
-    # still for a while.
-    "settle_min_s": 0.8,        # never accept an after-frame earlier than END + this
-    "settle_max_s": 3.5,        # give up (uncertain) when not settled by END + this
-    "no_motion_s": 1.5,         # no change seen until END + this -> the pulse was lost (0 deg) ...
-    "no_motion_full_s": 2.5,    # ... for a FULL pulse (rarely lost; the stream can lag > 1.5 s)
-    "stable_n": 5,              # settled = >= stable_n consecutive still DISTINCT frames ...
-    "stable_s": 0.5,            # ... spanning >= stable_s, all newer than END and than the first change
+    "settle_min_s": 0.35,       # never accept an after-frame earlier than END + this
+    "settle_max_s": 3.0,        # give up (uncertain) when not settled by END + this
+    "no_motion_s": 1.0,         # no change seen until END + this -> the pulse was lost (0 deg) ...
+    "no_motion_full_s": 1.4,    # ... for a FULL pulse (rarely lost; scaled up with recent stream latency)
+    "stable_n": 3,              # settled = >= stable_n consecutive still DISTINCT frames ...
+    "stable_s": 0.25,           # ... spanning >= stable_s, all newer than END and than the first change
     "distinct_only": True,      # frames that repeat the previous one (same content, or arriving < dup_gap_s
     "dup_gap_s": 0.012,         # after it: decoder repeats / bursts after a stall) are no evidence of rest
     "plaus_min_deg": {"full": 30.0, "blip": 3.0},   # a pulse that reads smaller than this is "not
-    "plaus_hold_s": 1.5,        # settled yet" unless it stays that small until END + plaus_hold_s
-    "start_still_s": 0.5,       # before the first pulse: the picture must be still this long ...
-    "start_still_n": 5,         # ... over at least this many distinct frames (no leftover motion)
-    "start_wait_s": 5.0,        # ... waiting at most this long for it
+    "plaus_hold_s": 1.0,        # settled yet" unless it stays that small until END + plaus_hold_s
+    "start_still_s": 0.25,      # before the first pulse: the picture must be still this long ...
+    "start_still_n": 3,         # ... over at least this many distinct frames (no leftover motion)
+    "start_wait_s": 4.0,        # ... waiting at most this long for it
     "high_latency_s": 1.0,      # log a warning when the stream lags more than this (and keep going)
     "wrong_way_deg": 4.0,       # a pulse that turns the other way by more than this aborts the turn
     "direct_max_deg": 65.0,     # re-measure the total against the start frame while within this
@@ -76,15 +91,24 @@ DEFAULTS = {
     "strip_half_deg": 50.0,     # the vision strip spans +/- this azimuth (tools/ebo_turn_vision.py AZ)
     "range_min_m": 0.25,        # clamp depth-sector ranges (nearest obstacle per sector) to this ...
     "range_far_m": 10.0,        # ... and treat non-obstacle sectors as this far (~pure rotation)
-    "lat_unknown_s": 2.0,       # stream latency assumed before any was measured (fresh bridge start)   # ...and accept it only if it roughly agrees with the summed pulses
+    "lat_unknown_s": 0.9,       # stream latency assumed before any was measured (fresh bridge start)
 }
 
 
 def load_config(path=None):
     cfg = json.loads(json.dumps(DEFAULTS))
+    env_dps = os.environ.get("EBO_TURN_DEG_PER_S", "").strip()
+    if env_dps:
+        try:
+            v = float(env_dps)
+            if math.isfinite(v) and v > 0:
+                cfg["deg_per_s"] = max(40.0, min(300.0, v))
+        except ValueError:
+            pass
     path = path or os.environ.get("EBO_TURN_CONFIG")
     if path and os.path.exists(path):
-        user = json.load(open(path))
+        with open(path) as fh:
+            user = json.load(fh)
         for k, v in user.items():
             if isinstance(v, dict) and isinstance(cfg.get(k), dict):
                 for k2, v2 in v.items():
@@ -95,6 +119,124 @@ def load_config(path=None):
             else:
                 cfg[k] = v
     return cfg
+
+
+def adaptive_pulse_duration(rem_deg, deg_per_s, cfg=None):
+    """Adaptive pulse duration (s) clamped safely to [adaptive_min_dur, adaptive_max_dur] ([0.15, 0.95] s)."""
+    cfg = cfg or DEFAULTS
+    rate = max(40.0, min(300.0, float(deg_per_s or cfg.get("deg_per_s", 125.0))))
+    lo = float(cfg.get("adaptive_min_dur", 0.15))
+    hi = float(cfg.get("adaptive_max_dur", 0.95))
+    return round(max(lo, min(hi, abs(float(rem_deg)) / rate)), 3)
+
+
+def blank_wall_timed_duration(rem_deg, deg_per_s, cfg=None):
+    """Calibrated timed fallback duration (s) clamped to [blank_wall_min_dur, blank_wall_max_dur] ([0.15, 1.2] s)."""
+    cfg = cfg or DEFAULTS
+    rate = max(40.0, min(300.0, float(deg_per_s or cfg.get("deg_per_s", 125.0))))
+    lo = float(cfg.get("blank_wall_min_dur", 0.15))
+    hi = float(cfg.get("blank_wall_max_dur", 1.2))
+    return round(max(lo, min(hi, abs(float(rem_deg)) / rate)), 3)
+
+
+def _extract_delta_current_a(info):
+    """Extract numeric motor current delta ΔI (A) from pulse info dict, if reported."""
+    if not isinstance(info, dict):
+        return None
+    for k in ("delta_current_a", "peak_delta_current_a"):
+        v = info.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+            return float(v)
+    return None
+
+
+def is_electrical_stall(info, cfg=None):
+    """True when pulse info reports a real physical wheel jam (high motor current ΔI spike)."""
+    cfg = cfg or DEFAULTS
+    if not isinstance(info, dict):
+        return False, None, None
+    delta_i = _extract_delta_current_a(info)
+    thr = float(cfg.get("stall_delta_a", 0.35))
+    if info.get("stopped_by_stall") or info.get("electrical_stall"):
+        why = str(info.get("reason") or (
+            f"electrical stall: ΔI +{delta_i:.2f} A >= {thr:.2f} A" if delta_i is not None else "electrical stall"
+        ))
+        return True, delta_i, why
+    if delta_i is not None and delta_i >= thr:
+        return True, delta_i, f"electrical stall: ΔI +{delta_i:.2f} A >= {thr:.2f} A"
+    return False, delta_i, None
+
+
+def _extract_std_luma(*objs):
+    """Return the lowest finite std_luma reported across frame / yaw / depth dicts, else None."""
+    vals = []
+    for obj in objs:
+        if not isinstance(obj, dict):
+            continue
+        v = obj.get("std_luma")
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+            vals.append(float(v))
+    return min(vals) if vals else None
+
+
+def detect_blank_wall(m=None, st=None, ref=None, depth_meta=None, cfg=None):
+    """Detect a blank/featureless white wall (never a real electrical jam; caller checks stall first).
+
+    Triggers when:
+      - frame luma variance is featureless (std_luma < 14.0), OR
+      - depth reports a close featureless/blocked wall (view_blocked with free_ahead_m <= 0.25 or None), OR
+      - vision pulse returns moved == True with |measured_deg| < lost_deg (2.0), OR
+      - vision pulse returns ncc >= 0.96 AND |measured_deg| < lost_deg (2.0) (unless std_luma clearly
+        proves a high-texture scene >= 22.0).
+    Returns (is_blank: bool, trigger_reason: str | None)."""
+    cfg = cfg or DEFAULTS
+    std_thr = float(cfg.get("blank_wall_std_luma", 14.0))
+    hi_tex_thr = float(cfg.get("blank_wall_high_texture_std", 22.0))
+    ncc_thr = float(cfg.get("blank_wall_ncc", 0.96))
+    lost_deg = float(cfg.get("lost_deg", 2.0))
+    free_thr = float(cfg.get("blank_wall_free_m", 0.25))
+
+    std_luma = _extract_std_luma(m, st, ref, depth_meta)
+    low_texture = std_luma is not None and std_luma < std_thr
+    high_texture = std_luma is not None and std_luma >= hi_tex_thr
+
+    depth_blank = False
+    if isinstance(depth_meta, dict) and depth_meta.get("view_blocked"):
+        free = depth_meta.get("free_ahead_m")
+        if free is None or (isinstance(free, (int, float)) and not isinstance(free, bool) and float(free) <= free_thr):
+            depth_blank = True
+
+    if m is None:
+        if low_texture:
+            return True, f"low_texture (std_luma={std_luma:.1f})"
+        if depth_blank:
+            return True, "depth_view_blocked"
+        return False, None
+
+    if not m.get("ok"):
+        if low_texture:
+            return True, f"low_texture (std_luma={std_luma:.1f})"
+        if depth_blank:
+            return True, "depth_view_blocked"
+        return False, None
+
+    deg_raw = m.get("deg")
+    deg = float(deg_raw) if isinstance(deg_raw, (int, float)) and not isinstance(deg_raw, bool) else 0.0
+    ncc_raw = m.get("ncc")
+    ncc = float(ncc_raw) if isinstance(ncc_raw, (int, float)) and not isinstance(ncc_raw, bool) else None
+    small_deg = abs(deg) < lost_deg
+    ncc_flat = ncc is not None and ncc >= ncc_thr and small_deg
+    moved_zero = isinstance(st, dict) and bool(st.get("moved")) and small_deg
+
+    if low_texture and small_deg:
+        return True, f"low_texture (std_luma={std_luma:.1f})"
+    if depth_blank and small_deg:
+        return True, "depth_view_blocked"
+    if moved_zero:
+        return True, "moved_zero_deg"
+    if ncc_flat and not high_texture:
+        return True, f"high_ncc_zero_deg (ncc={ncc:.3f})"
+    return False, None
 
 
 def _bearing_after(beta, d, theta, r):
@@ -217,18 +359,22 @@ class TurnError(Exception):
     pass
 
 
-def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=None, stopped=None):
+def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=None, stopped=None, depth_meta=None):
     """pulse(rx, seconds) -> (ok, info, t_end) where t_end = time.monotonic() after the last frame.
     vision: object with still(after, max_wait) / yaw(a, b) / chain(a, b, t0, t1) returning dicts.
     stopped (optional): () -> bool; checked before/after each pulse so /stop aborts immediately.
+    depth_meta (optional): () -> dict|None with view_blocked / free_ahead_m / std_luma from non-holding depth.
     Returns the /turn result dict."""
     cfg = cfg or load_config()
     nom = json.loads(json.dumps(cfg["nominal"]))
     bmin = dict(cfg["blip_min"])
     dur = json.loads(json.dumps(cfg["dur"]))
+    eff_dps = max(40.0, min(300.0, float(cfg.get("deg_per_s", 125.0))))
     pulses, total, uncertain = [], 0.0, False
     prev_side, flips, consec_lost = None, 0, 0
     stalled = False
+    blank_wall_fallback = False
+    turn_method = None
 
     def result(ok, reason):
         out = {"ok": bool(ok), "target_deg": target, "turned_deg": round(total, 1),
@@ -236,6 +382,10 @@ def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=
                "uncertain": uncertain, "reason": reason, "blip_dur": dict(dur["blip"])}
         if stalled:
             out["stalled"] = True
+        if blank_wall_fallback:
+            out["blank_wall_fallback"] = True
+        if turn_method is not None:
+            out["method"] = turn_method
         return out
 
     ref = vision.still(time.monotonic(), cfg["start_wait_s"], cfg["start_still_s"], cfg["start_still_n"])
@@ -243,16 +393,81 @@ def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=
         return result(False, "camera: " + ref.get("reason", "no still frame before turning"))
     ref_id = start_id = ref["id"]
 
-    def sectors_now():
-        if depth is None or not cfg.get("parallax"):
-            return None
-        try:
-            return depth()
-        except Exception as e:      # depth is optional: no correction rather than no turn
-            log(f"[turn] depth unavailable ({e}); no parallax correction")
-            return None
+    if abs(target) <= tol:
+        return result(True, "within tolerance")
 
-    start_sec = ref_sec = sectors_now()
+    def read_depth():
+        secs, meta = None, None
+        if depth is not None and (cfg.get("parallax") or depth_meta is None):
+            try:
+                raw = depth()
+            except Exception as e:      # depth is optional: no correction rather than no turn
+                log(f"[turn] depth unavailable ({e}); no parallax correction")
+                raw = None
+            if isinstance(raw, dict):
+                secs = raw.get("sectors") if cfg.get("parallax") else None
+                meta = {k: v for k, v in raw.items() if k != "sectors"}
+            elif isinstance(raw, list):
+                if cfg.get("parallax"):
+                    secs = raw
+                if raw and all(len(x) > 2 and x[2] == "blocked" for x in raw):
+                    meta = {"view_blocked": True, "free_ahead_m": 0.0}
+        if depth_meta is not None:
+            try:
+                dm = depth_meta()
+                if isinstance(dm, dict):
+                    meta = {**(meta or {}), **dm}
+            except Exception:
+                pass
+        return secs, meta
+
+    def finish_blank_wall(rem_deg, trigger, log_prefix="blank wall"):
+        nonlocal total, uncertain, stalled, blank_wall_fallback, turn_method
+        if abs(rem_deg) > tol:
+            fb_sign = 1 if rem_deg > 0 else -1
+            fb_rx = fb_sign * float(cfg.get("blank_wall_rx", 0.85))
+            fb_dur = blank_wall_timed_duration(rem_deg, eff_dps, cfg)
+            ok2, info2, _ = pulse(fb_rx, fb_dur)
+            if stopped and stopped():
+                return result(False, "stopped by /stop")
+            elec2, di2, why2 = is_electrical_stall(info2, cfg)
+            if elec2 or (not ok2 and isinstance(info2, dict) and info2.get("stopped_by_stall")):
+                stalled = True
+                p2 = {"kind": "blank_wall_timed", "rx": fb_rx, "dur": fb_dur, "measured_deg": 0.0,
+                      "method": "electrical_stall", "stopped_by_stall": True}
+                if di2 is not None:
+                    p2["delta_current_a"] = round(di2, 3)
+                pulses.append(p2)
+                log(f"[turn] blank-wall fallback aborted by electrical stall: {why2}")
+                return result(False, f"stalled: {why2}")
+            if not ok2:
+                return result(False, "pulse refused: " + str(info2.get("reason") or info2))
+            fb_deg = fb_sign * fb_dur * eff_dps
+            total += fb_deg
+            p2 = {"kind": "blank_wall_timed", "rx": fb_rx, "dur": fb_dur,
+                  "measured_deg": round(fb_deg, 1), "estimated_deg": round(fb_deg, 1),
+                  "method": "blank_wall_timed", "blank_wall": True, "blank_wall_trigger": trigger}
+            if di2 is not None:
+                p2["delta_current_a"] = round(di2, 3)
+            pulses.append(p2)
+            log(f"[turn] {log_prefix} ({trigger}): timed fallback rx={fb_rx:+.2f} {fb_dur:.2f}s -> est {fb_deg:+.1f} deg")
+        else:
+            log(f"[turn] {log_prefix} ({trigger}): pulse already covered target (est total {total:+.1f} deg)")
+        uncertain = True
+        blank_wall_fallback = True
+        turn_method = "blank_wall_timed"
+        return result(True, "blank_wall_timed_fallback")
+
+    start_sec, start_dmeta = read_depth()
+    ref_sec, ref_dmeta = start_sec, start_dmeta
+
+    # Pre-pulse blank-wall check: close featureless wall reported before even wasting a vision settle
+    pre_bw, pre_bw_why = detect_blank_wall(m=None, st=None, ref=ref, depth_meta=start_dmeta, cfg=cfg)
+    if pre_bw:
+        if stopped and stopped():
+            return result(False, "stopped by /stop")
+        return finish_blank_wall(target - total, pre_bw_why, log_prefix="pre-pulse blank wall")
+
     for n in range(max_pulses):
         if stopped and stopped():
             return result(False, "stopped by /stop")
@@ -263,8 +478,16 @@ def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=
         sign = 1 if rem > 0 else -1
         if prev_side is not None and side != prev_side:
             flips += 1
-        kind = "full" if abs(rem) >= cfg["full_min_frac"] * nom["full"][side] else "blip"
-        expect = nom[kind][side]
+        use_adaptive = (bool(cfg.get("adaptive_pulse", True)) and flips == 0
+                        and abs(rem) >= float(cfg.get("adaptive_min_rem_deg", 25.0)))
+        if use_adaptive:
+            kind = "full"
+            secs = adaptive_pulse_duration(rem, eff_dps, cfg)
+            expect = secs * eff_dps
+        else:
+            kind = "full" if abs(rem) >= cfg["full_min_frac"] * nom["full"][side] else "blip"
+            expect = nom[kind][side]
+            secs = dur[kind][side]
         max_flips = int(cfg.get("max_flips", 2))
         if flips > max_flips:
             return result(False, f"oscillation damped after {max_flips} reversals (rem {rem:+.1f} deg)")
@@ -273,7 +496,6 @@ def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=
         if kind == "blip" and abs(rem) + tol < bmin[side]:
             # even the smallest blip seen would overshoot beyond the tolerance
             return result(False, f"cannot refine further (smallest {side} pulse ~{bmin[side]:.0f} deg)")
-        secs = dur[kind][side]
         if flips >= 1 and kind == "blip":
             secs = max(cfg["blip_min_dur"], round(secs - cfg["blip_step"], 3))
         prev_side = side
@@ -281,32 +503,48 @@ def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=
         ok, info, t_end = pulse(sign * cfg["rx"], secs)
         if stopped and stopped():
             return result(False, "stopped by /stop")
+        # Electrical stall ALWAYS takes priority over blank-wall fallback (real physical wheel jam -> fail closed!)
+        elec_stall, delta_i, stall_why = is_electrical_stall(info, cfg)
+        if elec_stall:
+            stalled = True
+            p_st = {"kind": kind, "rx": sign * cfg["rx"], "dur": secs, "measured_deg": 0.0,
+                    "method": "electrical_stall", "stopped_by_stall": True}
+            if delta_i is not None:
+                p_st["delta_current_a"] = round(delta_i, 3)
+            pulses.append(p_st)
+            log(f"[turn] pulse {n + 1}: electrical stall ({stall_why}) - aborted")
+            return result(False, f"stalled: {stall_why}")
         if not ok:
             return result(False, "pulse refused: " + str(info.get("reason") or info))
         if cfg.get("settle_mode", "settle") == "settle" and hasattr(vision, "settle"):
             fresh = not RECENT_LAT
             lat = latency_estimate() if not fresh else cfg["lat_unknown_s"]
             ckind = dict(cfg, kind=kind)
+            if use_adaptive:
+                pmin = dict(cfg.get("plaus_min_deg") or {})
+                pmin[kind] = min(float(pmin.get(kind, 30.0)), max(3.0, 0.45 * expect))
+                ckind["plaus_min_deg"] = pmin
             if fresh:
-                # nothing measured yet (fresh start): do not accept an after-frame before the stream
-                # can possibly show the motion
-                ckind["settle_min_s"] = max(cfg["settle_min_s"], lat)
+                # fresh bridge start: keep settle_min bounded while no_motion_s still covers latency
+                ckind["settle_min_s"] = max(cfg["settle_min_s"], min(lat, 0.55))
             nm = cfg.get("no_motion_full_s", cfg["no_motion_s"]) if kind == "full" else cfg["no_motion_s"]
-            ckind["no_motion_s"] = max(nm, lat + (1.0 if kind == "full" else 0.7))
-            ckind["plaus_hold_s"] = max(cfg["plaus_hold_s"], lat + 0.7)
-            ckind["settle_max_s"] = max(cfg["settle_max_s"], ckind["no_motion_s"] + 1.2)
+            ckind["no_motion_s"] = max(nm, lat + (0.7 if kind == "full" else 0.5))
+            ckind["plaus_hold_s"] = max(cfg["plaus_hold_s"], lat + 0.5)
+            ckind["settle_max_s"] = max(cfg["settle_max_s"], ckind["no_motion_s"] + 1.0)
             st = vision.settle(ref_id, t_start, t_end, ckind)
             if st.get("ok") and st.get("moved"):
                 note_latency(st.get("latency_end_s"))
             elif st.get("ok") and st.get("moved") is False:
-                # looks lost: confirm with a longer rest window (a late motion would still show up here)
-                hold = max(cfg["start_still_s"], lat + 0.5)
-                st2 = vision.still(time.monotonic(), hold + 3.0, hold, cfg["start_still_n"])
-                if st2.get("ok"):
-                    m2 = vision.yaw(ref_id, st2["id"])
-                    if m2.get("ok") and abs(float(m2["deg"])) >= cfg["lost_deg"]:
-                        st = dict(st2, moved=True, late=True, settle_s=round(st2["t"] - t_end, 3))
-                        log(f"[turn] pulse {n + 1}: motion arrived late ({float(m2['deg']):+.1f} deg)")
+                st_low_tex, _ = detect_blank_wall(m=None, st=st, ref=ref, depth_meta=ref_dmeta, cfg=cfg)
+                if not st_low_tex:
+                    # looks lost: confirm with a rest window (a late motion would still show up here)
+                    hold = max(cfg["start_still_s"], min(lat, 1.0) + 0.3)
+                    st2 = vision.still(time.monotonic(), hold + 2.5, hold, cfg["start_still_n"])
+                    if st2.get("ok"):
+                        m2 = vision.yaw(ref_id, st2["id"])
+                        if m2.get("ok") and abs(float(m2["deg"])) >= cfg["lost_deg"]:
+                            st = dict(st2, moved=True, late=True, settle_s=round(st2["t"] - t_end, 3))
+                            log(f"[turn] pulse {n + 1}: motion arrived late ({float(m2['deg']):+.1f} deg)")
         else:
             st = vision.still(t_end + cfg["settle_s"], cfg["still_wait_s"])
         if not st.get("ok"):
@@ -314,16 +552,34 @@ def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=
                            "method": "none"})
             return result(False, "camera: " + st.get("reason", "no still frame after the pulse"))
         m = vision.yaw(ref_id, st["id"])
+        m_raw = m
         method = "strip_ncc"
         if not m.get("ok"):
+            # If the un-registered frame itself is featureless blank wall, avoid wasting chain/late retries
+            bw_fail, bw_fail_why = detect_blank_wall(m=m_raw, st=st, ref=ref, depth_meta=ref_dmeta, cfg=cfg)
+            if bw_fail:
+                spin_ok = (bool(st.get("moved"))
+                           or (delta_i is not None and delta_i >= float(cfg.get("motor_spin_min_delta_a", 0.05)))
+                           or (delta_i is None and secs >= float(cfg.get("adaptive_min_dur", 0.15))))
+                est_pulse = (sign * secs * eff_dps) if spin_ok else 0.0
+                p = {"kind": kind, "rx": sign * cfg["rx"], "dur": secs, "measured_deg": 0.0,
+                     "estimated_deg": round(est_pulse, 1), "method": "blank_wall_timed",
+                     "raw_method": "strip_ncc_failed", "blank_wall": True, "blank_wall_trigger": bw_fail_why}
+                if m_raw.get("ncc") is not None:
+                    p["ncc"] = m_raw.get("ncc")
+                if delta_i is not None:
+                    p["delta_current_a"] = round(delta_i, 3)
+                pulses.append(p)
+                total += est_pulse
+                return finish_blank_wall(target - total, bw_fail_why)
             c = vision.chain(ref_id, st["id"], t_start, st["t"])
             if c.get("ok"):
                 m, method = c, "chain"
                 uncertain = True       # chained frames tend to read short; corrected below if possible
             else:
-                # unmeasured: wait for a long rest (late motion included) and measure again
-                hold = max(cfg["start_still_s"], (latency_estimate() or cfg["lat_unknown_s"]) + 0.5)
-                st2 = vision.still(time.monotonic(), hold + 3.0, hold, cfg["start_still_n"])
+                # unmeasured: wait for a rest (late motion included) and measure again
+                hold = max(cfg["start_still_s"], min((latency_estimate() or cfg["lat_unknown_s"]), 1.0) + 0.3)
+                st2 = vision.still(time.monotonic(), hold + 2.5, hold, cfg["start_still_n"])
                 m2 = vision.yaw(ref_id, st2["id"]) if st2.get("ok") else {"ok": False}
                 if m2.get("ok"):
                     m, method, st = m2, "strip_ncc_late", st2
@@ -336,13 +592,34 @@ def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=
             deg = parallax_true_yaw(raw, ref_sec, cfg)
         p = {"kind": kind, "rx": sign * cfg["rx"], "dur": secs, "measured_deg": round(deg, 1),
              "method": method}
-        if method == "strip_ncc":
+        if use_adaptive:
+            p["adaptive"] = True
+        if method in ("strip_ncc", "strip_ncc_late"):
             p["ncc"] = m.get("ncc")
+        if delta_i is not None:
+            p["delta_current_a"] = round(delta_i, 3)
         if method != "nominal" and abs(deg - raw) >= 0.05:
             p["measured_raw_deg"] = round(raw, 1)
         for k in ("latency_s", "latency_end_s", "settle_s", "moved"):
             if st.get(k) is not None:
                 p[k] = st[k]
+        # Post-pulse blank-wall detection (no electrical stall, featureless wall / high-NCC zero-deg / moved-zero)
+        if method != "nominal":
+            is_bw, bw_why = detect_blank_wall(m=m, st=st, ref=ref, depth_meta=ref_dmeta, cfg=cfg)
+            if is_bw:
+                spin_ok = (bool(st.get("moved"))
+                           or (delta_i is not None and delta_i >= float(cfg.get("motor_spin_min_delta_a", 0.05)))
+                           or (delta_i is None and secs >= float(cfg.get("adaptive_min_dur", 0.15))))
+                est_pulse = (sign * secs * eff_dps) if spin_ok else 0.0
+                p["raw_method"] = method
+                p["method"] = "blank_wall_timed"
+                p["blank_wall"] = True
+                p["blank_wall_trigger"] = bw_why
+                p["estimated_deg"] = round(est_pulse, 1)
+                pulses.append(p)
+                total += est_pulse
+                log(f"[turn] pulse {n + 1}: blank wall detected ({bw_why}), est pulse {est_pulse:+.1f} deg")
+                return finish_blank_wall(target - total, bw_why)
         pulses.append(p)
         lat = (f" lat {st['latency_s']:.2f}s" if st.get("latency_s") is not None else " no motion") \
             if "moved" in st else ""
@@ -396,8 +673,10 @@ def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=
             nom[k2][side] = round(0.5 * nom[k2][side] + 0.5 * mag, 1)
             if k2 == "blip":
                 bmin[side] = min(bmin[side], mag)
+            if secs >= 0.20 and mag >= 10.0:
+                eff_dps = max(50.0, min(260.0, 0.6 * eff_dps + 0.4 * (mag / secs)))
         if abs(target - total) > tol and (n + 1) < max_pulses:
-            ref_sec = sectors_now()
+            ref_sec, ref_dmeta = read_depth()
     rem = target - total
     return result(abs(rem) <= tol, "within tolerance" if abs(rem) <= tol else f"max_pulses ({max_pulses}) reached")
 

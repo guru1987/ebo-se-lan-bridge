@@ -152,12 +152,18 @@ def _ncc_at(fa, va, fb, vb, k, dy=0):
     return (float((x * y).sum()) / den if den > 0 else -1.0), cols
 
 
+def _strip_luma_std(strip, valid):
+    vals = strip[valid]
+    return round(float(vals.std()), 2) if vals.size else 0.0
+
+
 def yaw_between(before, after, valid, max_shift=MAX_SHIFT):
     """Yaw (deg, + = robot turned right) that maps `before` onto `after` (levelled strips)."""
     fa, fb = _features(after), _features(before)
     # gradients at the edge of the lens' valid area are the same in every frame (they don't move
     # with the scene) and would vote for "no turn": ignore a margin along that edge
     valid = cv2.erode(valid.astype(np.uint8), np.ones((9, 9), np.uint8)).astype(bool)
+    std_luma = round(min(_strip_luma_std(before, valid), _strip_luma_std(after, valid)), 2)
     kmax = int(round(max_shift * PPD))
     ks = np.arange(-kmax, kmax + 1)
     scores = np.full(len(ks), -1.0)
@@ -187,7 +193,7 @@ def yaw_between(before, after, valid, max_shift=MAX_SHIFT):
     ok = best >= MIN_NCC and best - second >= MIN_MARGIN and overlap >= MIN_OVERLAP
     deg = deg * YAW_SCALE   # live closure 2026-10-04: 4x90 read 356 deg for a real ~342.5 -> ~0.962
     return {"ok": bool(ok), "deg": round(deg, 2), "ncc": round(best, 3), "margin": round(best - second, 3),
-            "overlap_deg": round(overlap, 1), "dy_px": best_dy, "method": "strip_ncc"}
+            "overlap_deg": round(overlap, 1), "dy_px": best_dy, "std_luma": std_luma, "method": "strip_ncc"}
 
 
 # ---------------------------------------------------------------- live frames
@@ -218,7 +224,7 @@ class FrameSource:
                 self.err = (self.proc.stderr.read() or b"").decode(errors="replace")[-200:]
                 return
             g = np.frombuffer(buf, np.uint8).reshape(self.h, self.w)
-            if g.std() < 3:           # grey frames before the first keyframe
+            if g.std() < 1.5:         # grey frames before the first keyframe
                 continue
             with self.lock:
                 self.frames.append((time.monotonic(), g))
@@ -291,7 +297,7 @@ class Service:
             if hold_s <= 0:
                 for (t0, s0), (t1, s1) in zip(strips, strips[1:]):
                     if self._is_still(s0, s1, v):
-                        return {"ok": True, "id": self._keep(t1, s1), "t": t1}
+                        return {"ok": True, "id": self._keep(t1, s1), "t": t1, "std_luma": _strip_luma_std(s1, v)}
             elif strips:
                 run = [strips[-1]]
                 for k in range(len(strips) - 2, -1, -1):
@@ -301,7 +307,8 @@ class Service:
                         break
                 if len(run) >= hold_n and run[-1][0] - run[0][0] >= hold_s:
                     t1, s1 = run[-1]
-                    return {"ok": True, "id": self._keep(t1, s1), "t": t1, "still_s": round(t1 - run[0][0], 3)}
+                    return {"ok": True, "id": self._keep(t1, s1), "t": t1, "still_s": round(t1 - run[0][0], 3),
+                            "std_luma": _strip_luma_std(s1, v)}
             self.sleep(0.05)
         n = len(self._distinct(after)) if self.src else 0
         return {"ok": False, "reason": ("picture not still" if hold_s > 0 else "no still frame") if n
@@ -353,7 +360,8 @@ class Service:
                 return {"ok": True, "id": i, "t": t, "moved": info["moved"],
                         "latency_s": None if tc is None else round(tc - t_start, 3),
                         "latency_end_s": None if tc is None else round(tc - t_end, 3),
-                        "settle_s": round(t - t_end, 3), "frames": len(meta)}
+                        "settle_s": round(t - t_end, 3), "frames": len(meta),
+                        "std_luma": _strip_luma_std(cache[t], v)}
             if state == "timeout" or now > deadline:
                 return {"ok": False, "reason": "picture did not settle" if meta else "no fresh frames",
                         "moved": info["moved"], "frames": len(meta)}
