@@ -301,11 +301,34 @@ class Bridge:
         threading.Thread(target=self._audio_feeder, daemon=True).start()
         threading.Thread(target=self._video_idle_watchdog, daemon=True).start()
 
+    def is_docked(self) -> bool:
+        """True when EBO SE telemetry reports charging or docked on pad."""
+        tel = getattr(self, "telemetry", None) or {}
+        bat = tel.get("battery") or {}
+        hb = tel.get("heartbeat") or {}
+        return bat.get("charge_status") == 1 or bool(hb.get("docked_bit"))
+
     def _video_idle_watchdog(self):
         idle_s = float(os.environ.get("EBO_VIDEO_IDLE_S", "30"))
         while self._running:
             time.sleep(5.0)
-            if idle_s <= 0 or not self.connected or self.paused or not self.video_enabled:
+            if not self.connected or self.paused:
+                continue
+            # Keep EBO's green/orange responder heartbeat LED visible while docked on charger.
+            eyes_off_docked = os.environ.get("EBO_IDLE_EYES_OFF_DOCKED", "0").strip().lower() in (
+                "1", "true", "yes", "on",
+            )
+            if getattr(self, "_idle_power_save", False) and not eyes_off_docked and self.is_docked():
+                cur_eyes = self.parameters.get("display-enable") if hasattr(self, "parameters") else None
+                if cur_eyes is not None and abs(float(cur_eyes) - 1.0) > 0.01:
+                    try:
+                        self.send_rdt(MAVLINK.param_set("display", "enable", 1.0,
+                                                        PARAMETERS["display-enable"]["type"]))
+                        self._saved_eyes = None
+                        print("[power] docked -> restored display/enable=1.0 (responder heartbeat LED on)", flush=True)
+                    except Exception:
+                        pass
+            if idle_s <= 0 or not self.video_enabled:
                 continue
             now = time.monotonic()
             with self._video_lease_lock:
@@ -318,7 +341,7 @@ class Bridge:
                 continue
             if guard is not None and time.monotonic() < guard.poll_until:
                 continue
-            if _turn_lock.locked():
+            if _turn_lock.locked() or _servo_lock.locked():
                 continue
             try:
                 self.set_video(False)
@@ -352,7 +375,11 @@ class Bridge:
         if not hasattr(self, "parameters"):
             return
         ir_off = os.environ.get("EBO_IDLE_IR_OFF", "1") != "0"
-        eyes_off = os.environ.get("EBO_IDLE_EYES_OFF", "1") != "0"
+        eyes_off_docked = os.environ.get("EBO_IDLE_EYES_OFF_DOCKED", "0").strip().lower() in (
+            "1", "true", "yes", "on",
+        )
+        docked_now = self.is_docked()
+        eyes_off = (os.environ.get("EBO_IDLE_EYES_OFF", "1") != "0") and (eyes_off_docked or not docked_now)
         audio_off = os.environ.get("EBO_IDLE_AUDIO_OFF", "0").strip().lower() in ("1", "true", "yes", "on")
         saved = {}
         if ir_off:
@@ -377,6 +404,16 @@ class Bridge:
                                                     PARAMETERS["display-enable"]["type"]))
                 except Exception:
                     pass
+        elif docked_now and not eyes_off_docked:
+            # Docked on charger: keep display/enable=1.0 so green/orange responder heartbeat LED stays visible.
+            cur_eyes = self.parameters.get("display-enable")
+            if cur_eyes is not None and abs(float(cur_eyes) - 1.0) > 0.01:
+                try:
+                    self.send_rdt(MAVLINK.param_set("display", "enable", 1.0,
+                                                    PARAMETERS["display-enable"]["type"]))
+                except Exception:
+                    pass
+            self._saved_eyes = None
         if audio_off:
             cur_audio = bool(getattr(self, "audio_enabled", True))
             if getattr(self, "_saved_audio_enabled", None) is None:
@@ -2797,6 +2834,212 @@ def goto(g: GotoReq, request: Request):
         rem -= est
     return with_dockwatch_notice({"ok": True, "phase": "done", "reason": "arrived",
                                   "target": target_info, "turn": turn_res, "legs": legs, "moved_m": round(moved_m, 3)})
+
+
+# ---- POST /servo_approach: 10-12 Hz closed-loop visual servoing & VFH-lite glide ----
+import ebo_visual_servo
+_servo_lock = threading.Lock()
+
+
+class ServoApproachReq(BaseModel):
+    mode: str = Field(default="patch", description="'patch' | 'dock' | 'bearing'")
+    u: Optional[float] = Field(default=None, ge=0.0, le=1.0, description="normalized image x (0=left, 1=right)")
+    v: Optional[float] = Field(default=None, ge=0.0, le=1.0, description="normalized image y (0=top, 1=bottom)")
+    bbox: Optional[list[float]] = Field(default=None, description="optional [u0, v0, u1, v1] normalized box")
+    color_hint: Optional[str] = Field(default=None, description="optional color hint (yellow|red|blue|green|orange|white)")
+    bearing_deg: Optional[float] = Field(default=None, ge=-180.0, le=180.0, description="target bearing (+ = right) for mode='bearing'")
+    dist_m: Optional[float] = Field(default=None, ge=0.05, le=3.0, description="target travel distance (m) for mode='bearing'")
+    stop_m: Optional[float] = Field(default=None, ge=0.18, le=1.5, description="stop distance (default 0.30 patch/bearing, 0.45 dock)")
+    max_s: float = Field(default=8.0, ge=0.5, le=15.0, description="max servo duration (s)")
+    max_ly: float = Field(default=0.68, ge=0.25, le=0.85, description="max forward throttle")
+    avoid_overhangs: bool = Field(default=True, description="repel from low furniture overhangs")
+    center_tol_deg: float = Field(default=6.0, ge=2.0, le=20.0, description="dock/patch dead-center tolerance (deg)")
+    min_conf: float = Field(default=0.42, ge=0.15, le=0.95, description="tracker fail-closed confidence threshold")
+    hfov_deg: float = Field(default=92.0, ge=40.0, le=140.0, description="horizontal camera FOV (deg)")
+
+
+def _servo_video_on(ttl_s: float = 25.0) -> bool:
+    bridge.touch_video("servo", ttl_s)
+    if guard is not None and GUARD_VIDEO_KEEP_URL:
+        try:
+            guard._video_keep()
+        except Exception:
+            pass
+    if not bridge.video_ready():
+        bridge.set_video(True)
+        t_end = time.monotonic() + 2.5
+        while not bridge.video_ready() and time.monotonic() < t_end:
+            time.sleep(0.1)
+    return bridge.video_ready()
+
+
+def _servo_depth_live_url() -> str:
+    if GUARD_URL:
+        return GUARD_URL
+    if DOCKWATCH_URL:
+        return DOCKWATCH_URL
+    base = os.environ.get("EBO_DEPTH_URL", "http://127.0.0.1:8040").rstrip("/")
+    if "/depth/" in base:
+        base = base.split("/depth/")[0]
+    return f"{base}/depth/live"
+
+
+_servo_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _servo_fetch_depth_live():
+    url = _servo_depth_live_url()
+    hdrs = {}
+    if WEB_USER:
+        hdrs["Authorization"] = "Basic " + base64.b64encode(f"{WEB_USER}:{WEB_PASS}".encode()).decode()
+    req = urllib.request.Request(url, headers=hdrs)
+    with _servo_opener.open(req, timeout=0.5) as r:
+        return json.loads(r.read())
+
+
+def _make_servo_grabber():
+    url = (os.environ.get("EBO_TURN_RTSP_URL")
+           or f"rtsp://{STREAM_USER}:{STREAM_PASS}@127.0.0.1:8554/{RTSP_PATH}")
+    gr = ebo_visual_servo.RtspFrameGrabber(url)
+    gr.start()
+    return gr
+
+
+@app.post("/servo_approach")
+def servo_approach(req: ServoApproachReq, request: Request):
+    """10-12 Hz closed-loop visual servoing glide ('patch' | 'dock' | 'bearing') with VFH-lite
+    obstacle/overhang repulsion, DepthGuard, progressive stop, and arc-weighted ΔI stall guard."""
+    mode = str(req.mode).strip().lower()
+    if mode not in ("patch", "dock", "bearing"):
+        raise HTTPException(status_code=400, detail="mode must be 'patch', 'dock', or 'bearing'")
+    if mode == "patch" and (req.u is None or req.v is None) and not (req.bbox and len(req.bbox) == 4):
+        raise HTTPException(status_code=400, detail="mode='patch' requires (u, v) or 4-element bbox")
+    if mode == "bearing" and (req.bearing_deg is None or req.dist_m is None):
+        raise HTTPException(status_code=400, detail="mode='bearing' requires bearing_deg and dist_m")
+
+    client = request.client.host if request.client else "-"
+    if bridge is None or bridge.paused:
+        return {"ok": False, "arrived": False, "mode": mode, "reason": "bridge paused (connection released)"}
+    refusal = dock_refusal(0.5, 0.2, client, "servo_approach")
+    if refusal is not None:
+        return with_dockwatch_notice({**refusal, "arrived": False, "mode": mode})
+    if not _servo_lock.acquire(blocking=False):
+        return {"ok": False, "arrived": False, "mode": mode, "reason": "another servo_approach is running"}
+    if not _turn_lock.acquire(blocking=False):
+        _servo_lock.release()
+        return {"ok": False, "arrived": False, "mode": mode, "reason": "a turn is currently running"}
+
+    grabber = None
+    stop0 = _stop_count
+    mid = None
+    try:
+        if guard is not None:
+            with guard.lock:
+                guard.move_id += 1
+                mid = guard.move_id
+                guard.trip = None
+                guard.active_ly = min(0.36, req.max_ly)
+
+        def _guarded_send_motor(ly=0.0, rx=0.0, lx=0.0, ry=0.0, buttons=0):
+            if guard is not None:
+                with guard.lock:
+                    if ly > 0.0 and guard.trip is not None and guard.trip.get("move_id") == mid:
+                        return
+                    send_motor(ly=ly, rx=rx, lx=lx, ry=ry, buttons=buttons)
+            else:
+                send_motor(ly=ly, rx=rx, lx=lx, ry=ry, buttons=buttons)
+
+        def _guard_arm(ly_val, hold_s):
+            if guard is None:
+                return
+            with guard.lock:
+                guard.active_ly = ly_val
+                if ly_val is not None and ly_val > 0.0 and hold_s > 0.0:
+                    guard.forward_until = time.monotonic() + float(hold_s)
+                else:
+                    guard.forward_until = 0.0
+
+        def _guard_trip():
+            if guard is None:
+                return None
+            with guard.lock:
+                tr = guard.trip
+                return tr if (tr is not None and tr.get("move_id") == mid) else None
+
+        frame_src = None
+        if mode in ("patch", "dock"):
+            if not _servo_video_on(req.max_s + 15.0):
+                return with_dockwatch_notice({
+                    "ok": False, "arrived": False, "mode": mode, "reason": "robot video is not running",
+                })
+            grabber = _make_servo_grabber()
+            frame_src = grabber.latest
+
+        ctrl = ebo_visual_servo.VisualServoController(
+            send_motor_fn=_guarded_send_motor,
+            depth_live_fn=_servo_fetch_depth_live,
+            depth_point_fn=(lambda u_val, v_val: _fetch_depth_point(u_val, v_val, "ebo_se")) if mode != "bearing" else None,
+            frame_source=frame_src,
+            acquire_video_fn=_servo_video_on,
+            release_video_fn=lambda: bridge.release_video_lease("servo"),
+            dock_refusal_fn=lambda ly_val, rx_val: dock_refusal(ly_val, rx_val, client, "servo_approach"),
+            wait_depth_ready_fn=(lambda: guard.wait_ready(GUARD_START_WAIT_S)) if guard is not None else None,
+            warmup_fn=warmup_if_idle,
+            battery_sample_fn=_live_battery_sample if STALL_GUARD_ENABLED else None,
+            progressive_stop_fn=progressive_stop_free_m,
+            stall_threshold_fn=stall_delta_threshold_a,
+            base_stop_free_fn=(lambda: guard.stop_free_m(0.0)) if guard is not None else (lambda: STOP_FREE_DEFAULT),
+            guard_trip_fn=_guard_trip if guard is not None else None,
+            guard_arm_fn=_guard_arm if guard is not None else None,
+            is_stopped_fn=lambda: _stop_count != stop0,
+            path_note_fn=path_since_dock_note,
+            motor_frame_s=MOTOR_FRAME_S,
+            stale_s=max(GUARD_STALE_S, 0.65),
+            stall_warmup_s=STALL_WARMUP_S,
+            stall_min_ly=STALL_MIN_LY,
+            log_fn=lambda m: print(m, flush=True),
+        )
+        res = ctrl.run(
+            mode=mode,
+            u=req.u,
+            v=req.v,
+            bbox=req.bbox,
+            color_hint=req.color_hint,
+            bearing_deg=req.bearing_deg,
+            dist_m=req.dist_m,
+            stop_m=req.stop_m,
+            max_s=req.max_s,
+            max_ly=req.max_ly,
+            avoid_overhangs=req.avoid_overhangs,
+            center_tol_deg=req.center_tol_deg,
+            min_conf=req.min_conf,
+            hfov_deg=req.hfov_deg,
+        )
+        print("[servo] " + json.dumps({k: res.get(k) for k in
+              ("ok", "arrived", "mode", "reason", "elapsed_s", "ticks", "end_dist_m", "final_err_deg", "mean_hz")}),
+              flush=True)
+        return with_dockwatch_notice(res)
+    finally:
+        if grabber is not None:
+            try:
+                grabber.close()
+            except Exception:
+                pass
+        if guard is not None:
+            with guard.lock:
+                guard.active_ly = None
+                if mid is None or guard.move_id == mid:
+                    guard.forward_until = 0.0
+        try:
+            send_motor()
+        except Exception:
+            pass
+        try:
+            bridge.release_video_lease("servo")
+        except Exception:
+            pass
+        _turn_lock.release()
+        _servo_lock.release()
 
 
 # Analog joystick: the panel POSTs the current vector at ~15 Hz while dragging. Each call
