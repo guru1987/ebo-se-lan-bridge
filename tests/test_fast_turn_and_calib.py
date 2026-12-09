@@ -949,5 +949,35 @@ class StandaloneLocalCalibAndZeroTrackerDefaultTests(unittest.TestCase):
                     self.assertEqual(net_calls["n"], 0, "Zero external tracker calls allowed in standalone mode!")
 
 
+class StripNccLateSignGuardTest(unittest.TestCase):
+    def test_strip_ncc_late_rejects_opposite_sign_false_match(self):
+        """2026-12-09 regression: opposite-sign strip_ncc_late (+72.6 deg on a left turn) must be
+        discarded as a false repeating-wall match and fall back to nominal instead of aborting."""
+        class FakeVision:
+            def __init__(self):
+                self.yaw_calls = 0
+                self.still_calls = 0
+            def still(self, *a, **kw):
+                self.still_calls += 1
+                return {"ok": True, "id": self.still_calls, "t": time.monotonic(), "std_luma": 25.0}
+            def settle(self, *a, **kw):
+                return {"ok": True, "id": 2, "t": time.monotonic(), "moved": True, "latency_s": 0.1, "settle_s": 0.2}
+            def yaw(self, a, b):
+                self.yaw_calls += 1
+                if self.yaw_calls == 1:
+                    return {"ok": False, "ncc": 0.12}   # initial strip_ncc misses
+                return {"ok": True, "deg": +72.6, "ncc": 0.72}  # spurious opposite-sign late match on left turn!
+            def chain(self, *a, **kw):
+                return {"ok": False}
+
+        cfg = {**ebo_turn.load_config("/nonexistent"), "deg_per_s": 170.0, "max_pulses": 1,
+               "settle_wait_s": 0.1, "start_wait_s": 0.1, "start_still_s": 0.05}
+        res = ebo_turn.run_turn(-90.0, 12.0, 1, lambda rx, d: (True, {"ok": True}, time.monotonic()),
+                                FakeVision(), cfg, log=lambda m: None)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["pulses"][0]["method"], "nominal", res["pulses"])
+        self.assertLess(res["turned_deg"], -60.0, res)
+
+
 if __name__ == "__main__":
     unittest.main()

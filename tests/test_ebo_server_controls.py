@@ -753,6 +753,7 @@ class DockWatchTests(unittest.TestCase):
                   mock.patch.object(ebo_server, "DOCKWATCH_POLL_S", 0.005),
                   mock.patch.object(ebo_server, "DOCKWATCH_CONFIRM_S", 0.15),
                   mock.patch.object(ebo_server, "DOCKWATCH_TIMEOUT_S", 2.0),
+                  mock.patch.object(ebo_server, "DOCKWATCH_STOP_M", 0.25),
                   mock.patch.object(ebo_server, "DOCKWATCH_RECOVER", False),
                   mock.patch.object(ebo_server, "GUARD_VIDEO_KEEP_URL", ""),
                   mock.patch.object(ebo_server, "WEB_USER", None)):
@@ -1058,6 +1059,7 @@ class DockRecoveryTests(unittest.TestCase):
                   mock.patch.object(ebo_server, "DOCKWATCH_POLL_S", 0.005),
                   mock.patch.object(ebo_server, "DOCKWATCH_CONFIRM_S", 0.1),
                   mock.patch.object(ebo_server, "DOCKWATCH_TIMEOUT_S", 3.0),
+                  mock.patch.object(ebo_server, "DOCKWATCH_STOP_M", 0.25),
                   mock.patch.object(ebo_server, "DOCKWATCH_RECOVER", True),
                   mock.patch.object(ebo_server, "DOCKWATCH_RECOVER_MAX", 2),
                   mock.patch.object(ebo_server, "DOCK_PREWAKE_S", 0),
@@ -1237,6 +1239,7 @@ class PreDockBlockedTests(unittest.TestCase):
                   mock.patch.object(ebo_server, "DOCKWATCH_POLL_S", 0.005),
                   mock.patch.object(ebo_server, "DOCKWATCH_CONFIRM_S", 0.1),
                   mock.patch.object(ebo_server, "DOCKWATCH_TIMEOUT_S", 0.5),
+                  mock.patch.object(ebo_server, "DOCKWATCH_STOP_M", 0.25),
                   mock.patch.object(ebo_server, "DOCKWATCH_RECOVER", True),
                   mock.patch.object(ebo_server, "DOCKWATCH_RECOVER_MAX", 2),
                   mock.patch.object(ebo_server, "DOCK_PREWAKE_S", 0),
@@ -1454,7 +1457,9 @@ class DockFinalApproachTests(unittest.TestCase):
                 calls["blocked"] = True
         fake = types.SimpleNamespace(charge=0, send_rdt=lambda *a: None)
         with mock.patch.object(ebo_server, "bridge", fake), mock.patch.object(ebo_server, "dockwatch", W()), \
-                mock.patch.object(ebo_server, "guard", None), mock.patch.object(ebo_server.time, "sleep", lambda s: None):
+                mock.patch.object(ebo_server, "guard", None), mock.patch.object(ebo_server.time, "sleep", lambda s: None), \
+                mock.patch.object(ebo_server, "DOCKWATCH_RECOVER", True), \
+                mock.patch.object(ebo_server, "DOCKWATCH_STOP_M", 0.25):
             ebo_server.do_action("dock", final_approach=True)
             self.assertNotIn("pre", calls)
             self.assertNotIn("blocked", calls)
@@ -1462,5 +1467,28 @@ class DockFinalApproachTests(unittest.TestCase):
             calls.clear()
             ebo_server.do_action("dock", final_approach=False)
             self.assertIn("pre", calls)
-            self.assertIn("blocked", calls)          # 0.11 m < 0.25 -> blocked before docking (normal rule)
+            self.assertIn("blocked", calls)          # 0.11 m < 0.25 -> blocked before docking (legacy recover=True)
+
+    def test_default_ir_dock_approach_completes_without_stopping_or_sidestepping(self):
+        """2026-12-09 regression: default DockWatch (stop_m=0.02, recover=False) lets EBO's IR lighthouse
+        approach nose-first to 0.04 m of the dock tower and complete charging without false STOP/sidestep."""
+        self.assertLessEqual(ebo_server.DOCKWATCH_STOP_M, 0.03)
+        self.assertFalse(ebo_server.DOCKWATCH_RECOVER)
+        fake = FakeVideoBridge(charge=0, video=True)
+        def dock_after_8(i):
+            if i >= 8:
+                fake.charge = 1
+        w = ScriptedDockWatch([0.40, 0.24, 0.17, 0.12, 0.09, 0.05, 0.04, 0.04, 0.04], on_poll=dock_after_8)
+        with mock.patch.object(ebo_server, "bridge", fake), \
+                mock.patch.object(ebo_server, "guard", None), \
+                mock.patch.object(ebo_server, "DOCKWATCH_POLL_S", 0.005), \
+                mock.patch.object(ebo_server, "DOCKWATCH_CONFIRM_S", 0.05), \
+                mock.patch.object(ebo_server, "DOCKWATCH_TIMEOUT_S", 2.0):
+            w.start()
+            t0 = time.monotonic()
+            while w.status()["active"] and time.monotonic() - t0 < 2.0:
+                time.sleep(0.01)
+        ev = w.status()["last_event"]
+        self.assertEqual(ev["kind"], "docked", ev)
+        self.assertEqual(fake.count(ebo_server.motor_frame()), 0)
 

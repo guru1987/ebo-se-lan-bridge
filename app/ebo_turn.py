@@ -587,7 +587,9 @@ def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=
                 hold = max(cfg["start_still_s"], min((latency_estimate() or cfg["lat_unknown_s"]), 1.0) + 0.3)
                 st2 = vision.still(time.monotonic(), hold + 2.5, hold, cfg["start_still_n"])
                 m2 = vision.yaw(ref_id, st2["id"]) if st2.get("ok") else {"ok": False}
-                if m2.get("ok"):
+                # Reject impossible opposite-sign late NCC matches (e.g. repeating wall texture matching
+                # +72.6 deg on a left command) and fall back to timed nominal instead of aborting sideways.
+                if m2.get("ok") and float(m2["deg"]) * sign >= -cfg["wrong_way_deg"]:
                     m, method, st = m2, "strip_ncc_late", st2
                 else:
                     m, method = {"deg": sign * expect}, "nominal"

@@ -1744,7 +1744,11 @@ DOCKWATCH_ON = os.environ.get("EBO_DOCKWATCH", "1").strip().lower() not in ("0",
 DOCKWATCH_URL = os.environ.get("EBO_DOCKWATCH_URL", "").strip()
 DOCKWATCH_TIMEOUT_S = float(os.environ.get("EBO_DOCKWATCH_TIMEOUT_S", "120"))
 DOCKWATCH_FINAL_TIMEOUT_S = float(os.environ.get("EBO_DOCKWATCH_FINAL_TIMEOUT_S", "45"))
-DOCKWATCH_STOP_M = float(os.environ.get("EBO_DOCKWATCH_STOP_M", "0.25"))
+# Calibrated 2026-12-09 live: EBO SE's charging dock is an IR lighthouse and firmware CMD_DOCK MUST
+# approach nose-first to ~0.03-0.05 m of the IR tower before spinning 180° onto the pins — even when
+# docking from >0.8 m across an apartment room. Stopping at 0.25 m aborted real docking at 0.09 m!
+# Default 0.02 m lets IR auto-docking finish while still stopping true nose-wedged/view-blocked stalls.
+DOCKWATCH_STOP_M = float(os.environ.get("EBO_DOCKWATCH_STOP_M", "0.02"))
 DOCKWATCH_POLL_S = float(os.environ.get("EBO_DOCKWATCH_POLL_S", "0.1"))
 DOCKWATCH_SHRINK_N = max(2, int(os.environ.get("EBO_DOCKWATCH_SHRINK_N", "3")))
 DOCKWATCH_STUCK_N = max(1, int(os.environ.get("EBO_DOCKWATCH_STUCK_N", "15")))
@@ -1762,7 +1766,9 @@ DOCKWATCH_WAKE_EVERY_S = 5.0
 # (refused -> turn 180 deg and try the other side once; refused again ->
 # abort), turn 90 deg back and relaunch the dock (pre-wake + a new watch). At most
 # EBO_DOCKWATCH_RECOVER_MAX retries, then "docking failed". EBO_DOCKWATCH_RECOVER=0 = stop only.
-DOCKWATCH_RECOVER = os.environ.get("EBO_DOCKWATCH_RECOVER", "1").strip().lower() not in ("0", "false", "off", "no")
+# Default off (2026-12-09): chaotic +-90 deg sidesteps pushed EBO away from its IR lighthouse dock.
+# Set EBO_DOCKWATCH_RECOVER=1 to opt back into legacy sidestep recovery.
+DOCKWATCH_RECOVER = os.environ.get("EBO_DOCKWATCH_RECOVER", "0").strip().lower() not in ("0", "false", "off", "no")
 DOCKWATCH_RECOVER_MAX = max(0, int(os.environ.get("EBO_DOCKWATCH_RECOVER_MAX", "2")))
 DOCKWATCH_TURN_RX = float(os.environ.get("EBO_DOCKWATCH_TURN_RX", "0.6"))
 DOCKWATCH_TURN_S = float(os.environ.get("EBO_DOCKWATCH_TURN_S", "1.0"))
