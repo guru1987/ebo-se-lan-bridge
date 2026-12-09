@@ -1,6 +1,12 @@
 """
 EBO-SE bridge supervisor.
 
+IMPORTANT — PERMANENT DEPLOYMENT CONSTRAINT (DO NOT VIOLATE):
+OVERHEAD CAMERA AND PIXEL 3 ARE NOT PERMANENT INFRASTRUCTURE.
+THE LAB ARENA IS NOT A PERMANENT ENVIRONMENT.
+IN REAL DEPLOYMENT, ROBOTS MOVE AUTONOMOUSLY ACROSS AN APARTMENT USING ONLY THEIR OWN ONBOARD SENSORS (ONBOARD CAMERA, ONBOARD DEPTH, IMU, ULTRASONIC, ODOMETRY), WITHOUT OVERHEAD CAMERA AND WITHOUT PIXEL 3.
+OVERHEAD CAMERA AND PIXEL 3 ARE STRICTLY TEMPORARY CALIBRATION AND TESTING HELPERS ONLY — NEVER REQUIRED RUNTIME DEPENDENCIES AND NEVER TO BE BUILT INTO PERMANENT NAVIGATION OR WORLD-MAP FEATURES.
+
 Spawns mediamtx (RTSP/WebRTC/HLS server), ffmpeg (H.265 passthrough, no transcode)
 and the native ebo_bridge. Forwards video frames to ffmpeg, parses inbound status
 (battery), exposes a small authenticated control API + web panel, and (optionally)
@@ -2317,8 +2323,10 @@ async def hls(path: str, request: Request):
             r.close()
     return StreamingResponse(gen(), media_type=r.headers.get("Content-Type", "application/octet-stream"))
 
-# ---- Optional arena-tracker auto-calibration closed loop (silent no-op if offline) ----
-ARENA_TRACKER_URL_DEFAULT = "http://127.0.0.1:8042"
+# ---- Standalone local persisted calibration + optional lab-only arena-tracker hook ----
+# Production default: ARENA_TRACKER_URL_DEFAULT = "" (OFF -> ZERO network calls to arena-tracker).
+# Developers may explicitly set EBO_ARENA_TRACKER_URL=http://127.0.0.1:8042 during temporary lab calibration.
+ARENA_TRACKER_URL_DEFAULT = ""
 ARENA_TRACKER_TIMEOUT_S = float(os.environ.get("EBO_ARENA_TRACKER_TIMEOUT_S", "0.20"))
 ARENA_CALIB_CACHE_S = float(os.environ.get("EBO_ARENA_CALIB_CACHE_S", "60.0"))
 ARENA_CALIB_SCALE_MIN = 0.75
@@ -2327,6 +2335,7 @@ ARENA_CALIB_MIN_SAMPLES = 3
 ARENA_CALIB_RECORD = os.environ.get("EBO_ARENA_CALIB_RECORD", "1").strip().lower() not in (
     "0", "false", "off", "no",
 )
+EBO_CALIB_FILE_DEFAULT = os.path.join(EBO_DIR, "ebo_local_calib.json")
 
 
 def _normalize_tracker_url(raw: str | None) -> str:
@@ -2334,6 +2343,29 @@ def _normalize_tracker_url(raw: str | None) -> str:
     if val.lower() in ("", "0", "off", "false", "no", "none"):
         return ""
     return val
+
+
+def _parse_clamped_scale(
+    val,
+    scale_min: float = ARENA_CALIB_SCALE_MIN,
+    scale_max: float = ARENA_CALIB_SCALE_MAX,
+) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(f) and f > 0.0):
+        return None
+    return round(max(float(scale_min), min(float(scale_max), f)), 4)
+
+
+def _default_calib_file() -> str:
+    raw = os.environ.get("EBO_CALIB_FILE")
+    if raw is not None:
+        return str(raw).strip()
+    return os.path.join(EBO_DIR, "ebo_local_calib.json")
 
 
 def parse_arena_calib_summary(
@@ -2397,8 +2429,8 @@ def parse_arena_calib_summary(
 
 
 class ArenaCalibClient:
-    """Lightweight optional client for arena-tracker /calib/summary, /calib/start, /calib/finish.
-    Cached up to cache_s (60 s) with fast 0.20 s timeout and silent offline backoff (<1 ms overhead)."""
+    """Standalone local persisted calibration (`ebo_local_calib.json` + `EBO_TURN_SCALE`/`EBO_DIST_SCALE`)
+    with an opt-in temporary lab-only `arena-tracker` client (OFF by default -> zero network calls)."""
 
     def __init__(
         self,
@@ -2409,6 +2441,7 @@ class ArenaCalibClient:
         scale_min: float = ARENA_CALIB_SCALE_MIN,
         scale_max: float = ARENA_CALIB_SCALE_MAX,
         record_enabled: bool = ARENA_CALIB_RECORD,
+        local_calib_file: str | None = None,
         clock=time.monotonic,
         opener=None,
     ):
@@ -2420,6 +2453,7 @@ class ArenaCalibClient:
         self.scale_min = float(scale_min)
         self.scale_max = float(scale_max)
         self.record_enabled = bool(record_enabled)
+        self.local_calib_file = _default_calib_file() if local_calib_file is None else str(local_calib_file).strip()
         self._clock = clock
         self._op = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self._lock = threading.Lock()
@@ -2429,6 +2463,140 @@ class ArenaCalibClient:
         self._online = False
         self._cached_summary = None
         self._parsed = parse_arena_calib_summary(None, self.min_samples, self.scale_min, self.scale_max)
+        self._local_turn_scale: float | None = None
+        self._local_dist_scale: float | None = None
+        self._local_updated_ts: float | None = None
+        self._load_local_calib()
+
+    def _load_local_calib(self) -> None:
+        path = self.local_calib_file
+        if not path or not os.path.isfile(path):
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            return
+        if not isinstance(data, dict):
+            return
+        ts = _parse_clamped_scale(data.get("turn_scale"), self.scale_min, self.scale_max)
+        ds = _parse_clamped_scale(data.get("dist_scale"), self.scale_min, self.scale_max)
+        upd = data.get("updated_ts")
+        with self._lock:
+            self._local_turn_scale = ts
+            self._local_dist_scale = ds
+            self._local_updated_ts = float(upd) if isinstance(upd, (int, float)) and not isinstance(upd, bool) else None
+
+    def set_local_calib(
+        self,
+        *,
+        turn_scale=None,
+        dist_scale=None,
+        persist: bool = True,
+    ) -> dict:
+        """Set and atomically persist standalone local calibration scales (clamped to [scale_min, scale_max])."""
+        new_ts = None
+        if turn_scale is not None:
+            new_ts = _parse_clamped_scale(turn_scale, self.scale_min, self.scale_max)
+            if new_ts is None:
+                raise ValueError("turn_scale must be a finite positive number")
+        new_ds = None
+        if dist_scale is not None:
+            new_ds = _parse_clamped_scale(dist_scale, self.scale_min, self.scale_max)
+            if new_ds is None:
+                raise ValueError("dist_scale must be a finite positive number")
+        now_ts = round(time.time(), 3)
+        with self._lock:
+            if new_ts is not None:
+                self._local_turn_scale = new_ts
+            if new_ds is not None:
+                self._local_dist_scale = new_ds
+            self._local_updated_ts = now_ts
+            payload = {
+                "turn_scale": self._local_turn_scale,
+                "dist_scale": self._local_dist_scale,
+                "updated_ts": self._local_updated_ts,
+                "scale_bounds": [self.scale_min, self.scale_max],
+            }
+            path = self.local_calib_file
+        if persist and path:
+            parent = os.path.dirname(os.path.abspath(path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(prefix=".ebo_local_calib.", suffix=".tmp", dir=parent or ".")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh, indent=2, sort_keys=True)
+                    fh.write("\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_path, path)
+            except Exception:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                raise
+        return self.info()
+
+    def _resolved_scales_locked(self) -> dict:
+        p = dict(self._parsed)
+        env_ts = _parse_clamped_scale(os.environ.get("EBO_TURN_SCALE"), self.scale_min, self.scale_max)
+        env_ds = _parse_clamped_scale(os.environ.get("EBO_DIST_SCALE"), self.scale_min, self.scale_max)
+
+        if self.url and p["turn_calibrated"]:
+            turn_scale = p["turn_scale"]
+            turn_samples = p["turn_samples"]
+            turn_cal = True
+            turn_src = "arena_tracker"
+        elif env_ts is not None:
+            turn_scale = env_ts
+            turn_samples = 0
+            turn_cal = True
+            turn_src = "env"
+        elif self._local_turn_scale is not None:
+            turn_scale = self._local_turn_scale
+            turn_samples = 0
+            turn_cal = True
+            turn_src = "local_file"
+        else:
+            turn_scale = 1.0
+            turn_samples = p["turn_samples"]
+            turn_cal = False
+            turn_src = "default"
+
+        if self.url and p["dist_calibrated"]:
+            dist_scale = p["dist_scale"]
+            dist_samples = p["dist_samples"]
+            dist_cal = True
+            dist_src = "arena_tracker"
+        elif env_ds is not None:
+            dist_scale = env_ds
+            dist_samples = 0
+            dist_cal = True
+            dist_src = "env"
+        elif self._local_dist_scale is not None:
+            dist_scale = self._local_dist_scale
+            dist_samples = 0
+            dist_cal = True
+            dist_src = "local_file"
+        else:
+            dist_scale = 1.0
+            dist_samples = p["dist_samples"]
+            dist_cal = False
+            dist_src = "default"
+
+        return {
+            "turn_scale": turn_scale,
+            "turn_samples": turn_samples,
+            "turn_calibrated": turn_cal,
+            "turn_source": turn_src,
+            "dist_scale": dist_scale,
+            "dist_samples": dist_samples,
+            "dist_calibrated": dist_cal,
+            "dist_source": dist_src,
+        }
 
     def reset_cache(self):
         with self._lock:
@@ -2473,10 +2641,10 @@ class ArenaCalibClient:
         base = float(base_deg_per_s if base_deg_per_s is not None else ebo_turn.load_config()["deg_per_s"])
         self.get_summary()
         with self._lock:
-            p = dict(self._parsed)
+            r = self._resolved_scales_locked()
             online = self._online
-        eff = round(base * p["turn_scale"], 2)
-        meta = {**p, "enabled": bool(self.url), "online": online,
+        eff = round(base * r["turn_scale"], 2)
+        meta = {**r, "enabled": bool(self.url), "tracker_enabled": bool(self.url), "online": online,
                 "base_deg_per_s": round(base, 2), "eff_deg_per_s": eff}
         return eff, meta
 
@@ -2484,20 +2652,30 @@ class ArenaCalibClient:
         base = float(ebo_turn.load_config()["deg_per_s"])
         self.get_summary()
         with self._lock:
-            p = dict(self._parsed)
+            r = self._resolved_scales_locked()
             online = self._online
             age_s = round(max(0.0, self._clock() - self._last_fetch_mono), 1) if self._fetched_once else None
+            local_snap = {
+                "file": self.local_calib_file or None,
+                "turn_scale": self._local_turn_scale,
+                "dist_scale": self._local_dist_scale,
+                "updated_ts": self._local_updated_ts,
+            }
         return {
             "enabled": bool(self.url),
+            "tracker_enabled": bool(self.url),
             "online": online,
             "base_deg_per_s": round(base, 2),
-            "eff_deg_per_s": round(base * p["turn_scale"], 2),
-            "turn_scale": p["turn_scale"],
-            "turn_samples": p["turn_samples"],
-            "turn_calibrated": p["turn_calibrated"],
-            "dist_scale": p["dist_scale"],
-            "dist_samples": p["dist_samples"],
-            "dist_calibrated": p["dist_calibrated"],
+            "eff_deg_per_s": round(base * r["turn_scale"], 2),
+            "turn_scale": r["turn_scale"],
+            "turn_samples": r["turn_samples"],
+            "turn_calibrated": r["turn_calibrated"],
+            "turn_source": r["turn_source"],
+            "dist_scale": r["dist_scale"],
+            "dist_samples": r["dist_samples"],
+            "dist_calibrated": r["dist_calibrated"],
+            "dist_source": r["dist_source"],
+            "local_calib": local_snap,
             "scale_bounds": [self.scale_min, self.scale_max],
             "cache_s": self.cache_s,
             "age_s": age_s,
@@ -2575,6 +2753,33 @@ class ArenaCalibClient:
 
 
 arena_calib = ArenaCalibClient()
+
+
+class LocalCalib(BaseModel):
+    turn_scale: Optional[float] = None
+    dist_scale: Optional[float] = None
+
+
+@app.get("/calib/local")
+def get_local_calib():
+    return JSONResponse({"ok": True, "calib": arena_calib.info()})
+
+
+@app.post("/calib/local")
+def set_local_calib(body: LocalCalib):
+    if body.turn_scale is None and body.dist_scale is None:
+        raise HTTPException(400, "provide turn_scale and/or dist_scale")
+    try:
+        info_d = arena_calib.set_local_calib(
+            turn_scale=body.turn_scale,
+            dist_scale=body.dist_scale,
+            persist=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except OSError as exc:
+        raise HTTPException(500, f"failed to persist local calibration: {exc}")
+    return JSONResponse({"ok": True, "calib": info_d})
 
 
 @app.get("/info")

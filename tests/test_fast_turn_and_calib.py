@@ -832,5 +832,122 @@ class TurnEndpointSafetyAndLeaseTests(unittest.TestCase):
             self.assertFalse(S._turn_lock.locked())
 
 
+class StandaloneLocalCalibAndZeroTrackerDefaultTests(unittest.TestCase):
+    def test_default_client_is_off_and_makes_zero_network_calls(self):
+        """Production default MUST have ARENA_TRACKER_URL_DEFAULT == '' and make ZERO HTTP calls."""
+        self.assertEqual(S.ARENA_TRACKER_URL_DEFAULT, "")
+        net_calls = {"n": 0}
+
+        def boom_open(req, timeout=0.2):
+            net_calls["n"] += 1
+            raise AssertionError(f"Default ArenaCalibClient MUST NOT hit network: {req.full_url}")
+
+        with tempfile.TemporaryDirectory(prefix="ebo-local-calib-") as td:
+            calib_path = os.path.join(td, "ebo_local_calib.json")
+            env_clean = {k: v for k, v in os.environ.items()
+                         if k not in ("EBO_ARENA_TRACKER_URL", "EBO_TURN_SCALE", "EBO_DIST_SCALE", "EBO_CALIB_FILE")}
+            env_clean["EBO_CALIB_FILE"] = calib_path
+            with mock.patch.dict(os.environ, env_clean, clear=True):
+                cli = S.ArenaCalibClient(opener=mock.Mock(open=mock.Mock(side_effect=boom_open)))
+                self.assertEqual(cli.url, "")
+                self.assertFalse(cli.info()["enabled"])
+                self.assertFalse(cli.info()["tracker_enabled"])
+                self.assertFalse(cli.info()["online"])
+                self.assertEqual(cli.info()["turn_source"], "default")
+                self.assertEqual(cli.info()["turn_scale"], 1.0)
+                self.assertEqual(cli.info()["dist_scale"], 1.0)
+                eff, meta = cli.effective_deg_per_s(125.0)
+                self.assertEqual(eff, 125.0)
+                self.assertFalse(meta["turn_calibrated"])
+                self.assertIsNone(cli.get_summary(force=True))
+                self.assertIsNone(cli.start_calib("turn", cmd_deg=-90.0))
+                self.assertFalse(cli.finish_calib("tok-never", async_send=False))
+                self.assertEqual(net_calls["n"], 0, "Default client must make ZERO network requests!")
+
+    def test_local_persisted_calib_endpoint_clamping_reload_and_env_override(self):
+        from fastapi.testclient import TestClient
+
+        net_calls = {"n": 0}
+
+        def boom_open(req, timeout=0.2):
+            net_calls["n"] += 1
+            raise AssertionError(f"Standalone local calib MUST NOT hit network: {req.full_url}")
+
+        with tempfile.TemporaryDirectory(prefix="ebo-local-calib-http-") as td:
+            calib_path = os.path.join(td, "state", "ebo_local_calib.json")
+            env_clean = {k: v for k, v in os.environ.items()
+                         if k not in ("EBO_ARENA_TRACKER_URL", "EBO_TURN_SCALE", "EBO_DIST_SCALE", "EBO_CALIB_FILE")}
+            env_clean["EBO_CALIB_FILE"] = calib_path
+
+            with mock.patch.dict(os.environ, env_clean, clear=True):
+                cli = S.ArenaCalibClient(local_calib_file=calib_path,
+                                         opener=mock.Mock(open=mock.Mock(side_effect=boom_open)))
+                b = _make_fake_bridge(charge=0)
+                sim = _LinearTurnSim(true_dps=140.0, max_direct_yaw=100.0)
+
+                with mock.patch.object(S, "bridge", b), \
+                     mock.patch.object(S, "guard", None), \
+                     mock.patch.object(S, "dockwatch", None), \
+                     mock.patch.object(S, "WEB_USER", None), \
+                     mock.patch.object(S, "arena_calib", cli), \
+                     mock.patch.object(S, "turn_vision", return_value=sim), \
+                     mock.patch.object(S, "_turn_pulse", side_effect=sim.pulse):
+                    client = TestClient(S.app)
+
+                    # 1) POST /calib/local persists turn_scale & dist_scale to disk
+                    r_set = client.post("/calib/local", json={"turn_scale": 1.12, "dist_scale": 0.96})
+                    self.assertEqual(r_set.status_code, 200, r_set.text)
+                    c1 = r_set.json()["calib"]
+                    self.assertTrue(c1["turn_calibrated"])
+                    self.assertTrue(c1["dist_calibrated"])
+                    self.assertAlmostEqual(c1["turn_scale"], 1.12, places=4)
+                    self.assertAlmostEqual(c1["dist_scale"], 0.96, places=4)
+                    self.assertEqual(c1["turn_source"], "local_file")
+                    self.assertEqual(c1["dist_source"], "local_file")
+                    self.assertAlmostEqual(c1["eff_deg_per_s"], 140.0, places=2)
+                    self.assertTrue(os.path.isfile(calib_path))
+
+                    # 2) POST /turn immediately uses persisted local eff_deg_per_s=140.0 with ZERO external camera calls!
+                    r_turn = client.post("/turn", json={"deg": 70.0, "tol": 5.0}).json()
+                    self.assertTrue(r_turn["ok"], r_turn)
+                    self.assertEqual(len(r_turn["pulses"]), 1)
+                    self.assertAlmostEqual(r_turn["pulses"][0]["dur"], round(70.0 / 140.0, 3), places=3)
+
+                    # 3) Clamping strictly enforced to [0.75, 1.35] & partial update preserves other field
+                    r_hi = client.post("/calib/local", json={"turn_scale": 3.5}).json()["calib"]
+                    self.assertEqual(r_hi["turn_scale"], 1.35)
+                    self.assertAlmostEqual(r_hi["dist_scale"], 0.96, places=4)
+
+                    r_lo = client.post("/calib/local", json={"dist_scale": 0.25}).json()["calib"]
+                    self.assertEqual(r_lo["turn_scale"], 1.35)
+                    self.assertEqual(r_lo["dist_scale"], 0.75)
+
+                    # 4) Invalid / empty payloads rejected cleanly with HTTP 400
+                    self.assertEqual(client.post("/calib/local", json={}).status_code, 400)
+                    self.assertEqual(client.post("/calib/local", json={"turn_scale": -0.5}).status_code, 400)
+                    self.assertEqual(client.post("/calib/local", json={"dist_scale": 0.0}).status_code, 400)
+
+                    # 5) Simulate bridge restart in an apartment -> fresh ArenaCalibClient reloads persisted file!
+                    cli_restarted = S.ArenaCalibClient(
+                        local_calib_file=calib_path,
+                        opener=mock.Mock(open=mock.Mock(side_effect=boom_open)),
+                    )
+                    info_r = cli_restarted.info()
+                    self.assertEqual(info_r["turn_scale"], 1.35)
+                    self.assertEqual(info_r["dist_scale"], 0.75)
+                    self.assertEqual(info_r["turn_source"], "local_file")
+                    self.assertFalse(info_r["enabled"])
+
+                    # 6) Env overrides EBO_TURN_SCALE / EBO_DIST_SCALE take precedence over local file (also clamped)
+                    with mock.patch.dict(os.environ, {"EBO_TURN_SCALE": "1.08", "EBO_DIST_SCALE": "0.50"}):
+                        info_env = cli_restarted.info()
+                        self.assertAlmostEqual(info_env["turn_scale"], 1.08, places=4)
+                        self.assertEqual(info_env["turn_source"], "env")
+                        self.assertEqual(info_env["dist_scale"], 0.75)
+                        self.assertEqual(info_env["dist_source"], "env")
+
+                    self.assertEqual(net_calls["n"], 0, "Zero external tracker calls allowed in standalone mode!")
+
+
 if __name__ == "__main__":
     unittest.main()
