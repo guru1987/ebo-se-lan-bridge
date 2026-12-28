@@ -3133,7 +3133,7 @@ def security_task_write(body: ScheduledSecurityTask):
 class Move(BaseModel):
     ly: float = Field(default=0.0, ge=-1.0, le=1.0)
     rx: float = Field(default=0.0, ge=-1.0, le=1.0)
-    duration: float = Field(default=0.4, gt=0.0, le=2.0)
+    duration: float = Field(default=0.4, gt=0.0, le=10.0)
 
 @app.post("/move")
 def move(m: Move, request: Request):
