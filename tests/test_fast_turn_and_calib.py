@@ -978,6 +978,40 @@ class StripNccLateSignGuardTest(unittest.TestCase):
         self.assertEqual(res["pulses"][0]["method"], "nominal", res["pulses"])
         self.assertLess(res["turned_deg"], -60.0, res)
 
+    def test_strip_ncc_primary_rejects_opposite_sign_wall_alias(self):
+        """2026-12-28 regression: opposite-sign primary strip_ncc (-74.5 deg on a +120 deg right turn)
+        must recover via vision.chain() when available, or fall back to calibrated nominal on >=55 deg
+        wall aliases when chain fails, instead of aborting with 'pulse turned the wrong way'."""
+        class FakeVision:
+            def __init__(self, chain_res):
+                self.chain_res = chain_res
+                self.still_calls = 0
+            def still(self, *a, **kw):
+                self.still_calls += 1
+                return {"ok": True, "id": self.still_calls, "t": time.monotonic(), "std_luma": 25.0}
+            def settle(self, *a, **kw):
+                return {"ok": True, "id": 2, "t": time.monotonic(), "moved": True, "latency_s": 0.1, "settle_s": 0.2}
+            def yaw(self, a, b):
+                return {"ok": True, "deg": -74.5, "ncc": 0.68}
+            def chain(self, *a, **kw):
+                return dict(self.chain_res)
+
+        cfg = {**ebo_turn.load_config("/nonexistent"), "deg_per_s": 125.0, "max_pulses": 1,
+               "settle_wait_s": 0.1, "start_wait_s": 0.1, "start_still_s": 0.05}
+        # Case 1: chain tracks the real +82 deg right turn -> chain_anti_alias
+        res1 = ebo_turn.run_turn(+120.0, 45.0, 1, lambda rx, d: (True, {"ok": True}, time.monotonic()),
+                                 FakeVision({"ok": True, "deg": +82.0}), cfg, log=lambda m: None)
+        self.assertTrue(res1["ok"], res1)
+        self.assertEqual(res1["pulses"][0]["method"], "chain_anti_alias", res1["pulses"])
+        self.assertAlmostEqual(res1["turned_deg"], 82.0, delta=1.0)
+
+        # Case 2: chain fails on blank wall -> nominal_anti_alias (never trusts -74.5 deg!)
+        res2 = ebo_turn.run_turn(+120.0, 45.0, 1, lambda rx, d: (True, {"ok": True}, time.monotonic()),
+                                 FakeVision({"ok": False}), cfg, log=lambda m: None)
+        self.assertTrue(res2["ok"], res2)
+        self.assertEqual(res2["pulses"][0]["method"], "nominal_anti_alias", res2["pulses"])
+        self.assertGreater(res2["turned_deg"], 80.0, res2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -636,18 +636,38 @@ def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=
         if st.get("latency_end_s") is not None and st["latency_end_s"] > cfg["high_latency_s"]:
             log(f"[turn] note: high stream latency {st['latency_end_s']:.2f} s after END (continuing)")
         if deg * sign < -cfg["wrong_way_deg"]:
-            # re-measure once on a fresh still frame before believing it (a late frame can fake this)
-            st2 = vision.still(time.monotonic(), cfg["start_wait_s"], cfg["start_still_s"],
-                               cfg["start_still_n"])
-            m2 = vision.yaw(ref_id, st2["id"]) if st2.get("ok") else {"ok": False}
-            if m2.get("ok") and float(m2["deg"]) * sign >= -cfg["wrong_way_deg"]:
-                deg = float(m2["deg"])
-                p["measured_deg"], p["remeasured"] = round(deg, 1), True
-                st = st2
-                log(f"[turn] pulse {n + 1}: re-measured {deg:+.1f} deg")
+            # Reject impossible opposite-sign strip_ncc wall aliases (e.g. a wide right turn matching
+            # -75 deg on a blank/repeating white wall): chain intermediate frames first to recover the
+            # real turn angle, or fall back to calibrated nominal on large (>=35 deg) full-pulse flips.
+            c_aa = (vision.chain(ref_id, st["id"], t_start, st["t"])
+                    if (method == "strip_ncc" and hasattr(vision, "chain")) else {"ok": False})
+            if c_aa.get("ok") and float(c_aa["deg"]) * sign > 0:
+                deg = parallax_true_yaw(float(c_aa["deg"]), ref_sec, cfg)
+                p["alias_raw_deg"] = p["measured_deg"]
+                p["measured_deg"], p["method"] = round(deg, 1), "chain_anti_alias"
+                uncertain = True
+                log(f"[turn] pulse {n + 1}: rejected opposite-sign strip_ncc alias "
+                    f"({p['alias_raw_deg']:+.1f} deg); chain -> {deg:+.1f} deg")
+            elif (not c_aa.get("ok")) and method == "strip_ncc" and kind == "full" and abs(deg) >= 55.0:
+                p["alias_raw_deg"] = p["measured_deg"]
+                deg = sign * expect
+                p["measured_deg"], p["method"] = round(deg, 1), "nominal_anti_alias"
+                uncertain = True
+                log(f"[turn] pulse {n + 1}: rejected impossible opposite-sign wall alias "
+                    f"({p['alias_raw_deg']:+.1f} deg); nominal -> {deg:+.1f} deg")
             else:
-                total += deg
-                return result(False, f"pulse turned the wrong way ({deg:+.1f} deg) - stopped")
+                # re-measure once on a fresh still frame before believing it (a late frame can fake this)
+                st2 = vision.still(time.monotonic(), cfg["start_wait_s"], cfg["start_still_s"],
+                                   cfg["start_still_n"])
+                m2 = vision.yaw(ref_id, st2["id"]) if st2.get("ok") else {"ok": False}
+                if m2.get("ok") and float(m2["deg"]) * sign >= -cfg["wrong_way_deg"]:
+                    deg = float(m2["deg"])
+                    p["measured_deg"], p["remeasured"] = round(deg, 1), True
+                    st = st2
+                    log(f"[turn] pulse {n + 1}: re-measured {deg:+.1f} deg")
+                else:
+                    total += deg
+                    return result(False, f"pulse turned the wrong way ({deg:+.1f} deg) - stopped")
         total += deg
         ref_id = st["id"]
         if abs(total) <= cfg["direct_max_deg"]:
