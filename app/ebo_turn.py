@@ -40,21 +40,26 @@ DEFAULTS = {
     # pulse seconds per kind and side; nominal |deg| they usually give (adapted during a run)
     "dur": {"blip": {"right": 0.18, "left": 0.15}, "full": {"right": 0.30, "left": 0.30}},
     "nominal": {"blip": {"right": 15.0, "left": 16.0}, "full": {"right": 50.0, "left": 56.0}},
-    # Calibrated angular velocity (deg/s) at rx=±0.85..1.0 for adaptive single-pulse sizing and
-    # blank-wall timed fallback. Overridable via EBO_TURN_DEG_PER_S and refined by arena-tracker.
-    "deg_per_s": 125.0,
+    # Calibrated angular velocity (deg/s) at rx=1.0 in short <=0.32s on-the-spot pulses (2026-12-02:
+    # 0.30s -> +50.6 deg right [3.1mm drift], -55.8 deg left [4.4mm drift]). Capping each pulse at <=0.32s
+    # keeps every pulse inside strip_ncc's high-overlap sweet spot (<=~55 deg, never hitting the 78 deg cliff)
+    # and avoids the 70-80mm lateral drift seen on long continuous spins.
+    "deg_per_s": 165.0,
     "adaptive_pulse": True,
     "adaptive_min_dur": 0.15,
-    "adaptive_max_dur": 0.95,
+    "adaptive_max_dur": 0.32,
     "adaptive_min_rem_deg": 25.0,
-    # Blank-wall detection & calibrated timed fallback (immune to featureless white-wall stalls)
+    # Blank-wall detection & chunked calibrated timed fallback (rx=1.0, <=0.30s chunks so EBO spins on
+    # the spot with <4mm drift and re-engages vision closed-loop as soon as it turns away from the wall)
     "blank_wall_ncc": 0.96,
     "blank_wall_std_luma": 14.0,
     "blank_wall_high_texture_std": 22.0,
     "blank_wall_free_m": 0.25,
-    "blank_wall_rx": 0.85,
+    "blank_wall_rx": 1.0,
     "blank_wall_min_dur": 0.15,
-    "blank_wall_max_dur": 1.2,
+    "blank_wall_chunk_dur": 0.30,
+    "blank_wall_max_dur": 0.32,
+    "blank_wall_pause_s": 0.15,
     # Electrical stall awareness: distinguish real physical wheel jam (high ΔI) from blank wall
     "stall_delta_a": 0.35,
     "motor_spin_min_delta_a": 0.05,
@@ -128,21 +133,72 @@ def load_config(path=None):
 
 
 def adaptive_pulse_duration(rem_deg, deg_per_s, cfg=None):
-    """Adaptive pulse duration (s) clamped safely to [adaptive_min_dur, adaptive_max_dur] ([0.15, 0.95] s)."""
+    """Adaptive pulse duration (s) clamped safely to [adaptive_min_dur, adaptive_max_dur] ([0.15, 0.32] s)
+    so each pulse stays inside vision strip overlap (<=~55 deg) with minimal lateral drift."""
     cfg = cfg or DEFAULTS
-    rate = max(40.0, min(300.0, float(deg_per_s or cfg.get("deg_per_s", 125.0))))
+    rate = max(40.0, min(300.0, float(deg_per_s or cfg.get("deg_per_s", 165.0))))
     lo = float(cfg.get("adaptive_min_dur", 0.15))
-    hi = float(cfg.get("adaptive_max_dur", 0.95))
+    hi = float(cfg.get("adaptive_max_dur", 0.32))
     return round(max(lo, min(hi, abs(float(rem_deg)) / rate)), 3)
 
 
 def blank_wall_timed_duration(rem_deg, deg_per_s, cfg=None):
-    """Calibrated timed fallback duration (s) clamped to [blank_wall_min_dur, blank_wall_max_dur] ([0.15, 1.2] s)."""
+    """Single blank-wall timed chunk duration (s) clamped to [blank_wall_min_dur, blank_wall_chunk_dur]."""
     cfg = cfg or DEFAULTS
-    rate = max(40.0, min(300.0, float(deg_per_s or cfg.get("deg_per_s", 125.0))))
+    rate = max(40.0, min(300.0, float(deg_per_s or cfg.get("deg_per_s", 165.0))))
     lo = float(cfg.get("blank_wall_min_dur", 0.15))
-    hi = float(cfg.get("blank_wall_max_dur", 1.2))
+    hi = float(cfg.get("blank_wall_chunk_dur", cfg.get("blank_wall_max_dur", 0.30)))
     return round(max(lo, min(hi, abs(float(rem_deg)) / rate)), 3)
+
+
+def run_timed_turn(target, tol, pulse, cfg=None, log=print, stopped=None, method="camera_unavailable_timed"):
+    """Pure chunked timed fallback (rx=+-1.0, <=0.30s on-the-spot chunks) when camera/vision is unavailable.
+    Never blocks an in-place turn just because the camera is covered or offline."""
+    cfg = cfg or load_config()
+    eff_dps = max(40.0, min(300.0, float(cfg.get("deg_per_s", 165.0))))
+    rx_mag = float(cfg.get("blank_wall_rx", 1.0))
+    pause_s = float(cfg.get("blank_wall_pause_s", 0.15))
+    pulses, total, stalled = [], 0.0, False
+    for _ in range(12):
+        if stopped and stopped():
+            return {"ok": False, "target_deg": target, "turned_deg": round(total, 1),
+                    "error_deg": round(total - target, 1), "tol_deg": tol, "pulses": pulses,
+                    "uncertain": True, "blank_wall_fallback": True, "method": method, "reason": "stopped by /stop"}
+        rem = target - total
+        if abs(rem) <= tol:
+            break
+        sign = 1 if rem > 0 else -1
+        dur = blank_wall_timed_duration(rem, eff_dps, cfg)
+        ok2, info2, _ = pulse(sign * rx_mag, dur)
+        elec2, di2, why2 = is_electrical_stall(info2, cfg)
+        if elec2 or (not ok2 and isinstance(info2, dict) and info2.get("stopped_by_stall")):
+            stalled = True
+            p2 = {"kind": "blank_wall_timed", "rx": sign * rx_mag, "dur": dur, "measured_deg": 0.0,
+                  "method": "electrical_stall", "stopped_by_stall": True}
+            if di2 is not None:
+                p2["delta_current_a"] = round(di2, 3)
+            pulses.append(p2)
+            log(f"[turn] timed turn aborted by electrical stall: {why2}")
+            return {"ok": False, "target_deg": target, "turned_deg": round(total, 1),
+                    "error_deg": round(total - target, 1), "tol_deg": tol, "pulses": pulses,
+                    "uncertain": True, "stalled": True, "method": "electrical_stall", "reason": f"stalled: {why2}"}
+        if not ok2:
+            return {"ok": False, "target_deg": target, "turned_deg": round(total, 1),
+                    "error_deg": round(total - target, 1), "tol_deg": tol, "pulses": pulses,
+                    "uncertain": True, "method": method, "reason": "pulse refused: " + str(info2.get("reason") or info2)}
+        est = sign * dur * eff_dps
+        total += est
+        p2 = {"kind": "blank_wall_timed", "rx": sign * rx_mag, "dur": dur,
+              "measured_deg": round(est, 1), "estimated_deg": round(est, 1), "method": method}
+        if di2 is not None:
+            p2["delta_current_a"] = round(di2, 3)
+        pulses.append(p2)
+        log(f"[turn] {method}: chunk rx={sign * rx_mag:+.2f} {dur:.2f}s -> est {est:+.1f} deg (total {total:+.1f})")
+        if abs(target - total) > tol and pause_s > 0:
+            time.sleep(pause_s)
+    return {"ok": not stalled, "target_deg": target, "turned_deg": round(total, 1),
+            "error_deg": round(total - target, 1), "tol_deg": tol, "pulses": pulses,
+            "uncertain": True, "blank_wall_fallback": True, "method": method, "reason": method}
 
 
 def _extract_delta_current_a(info):
@@ -238,7 +294,7 @@ def detect_blank_wall(m=None, st=None, ref=None, depth_meta=None, cfg=None):
         return True, f"low_texture (std_luma={std_luma:.1f})"
     if depth_blank and small_deg:
         return True, "depth_view_blocked"
-    if moved_zero:
+    if moved_zero and not high_texture and (low_texture or depth_blank or (ncc is not None and ncc >= ncc_thr)):
         return True, "moved_zero_deg"
     if ncc_flat and not high_texture:
         return True, f"high_ncc_zero_deg (ncc={ncc:.3f})"
@@ -396,7 +452,9 @@ def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=
 
     ref = vision.still(time.monotonic(), cfg["start_wait_s"], cfg["start_still_s"], cfg["start_still_n"])
     if not ref.get("ok"):
-        return result(False, "camera: " + ref.get("reason", "no still frame before turning"))
+        log(f"[turn] no initial vision frame ({ref.get('reason')}); falling back to chunked timed turn")
+        return run_timed_turn(target, tol, pulse, cfg=cfg, log=log, stopped=stopped,
+                              method="camera_unavailable_timed")
     ref_id = start_id = ref["id"]
 
     if abs(target) <= tol:
@@ -427,52 +485,84 @@ def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=
                 pass
         return secs, meta
 
-    def finish_blank_wall(rem_deg, trigger, log_prefix="blank wall"):
-        nonlocal total, uncertain, stalled, blank_wall_fallback, turn_method
-        if abs(rem_deg) > tol:
-            fb_sign = 1 if rem_deg > 0 else -1
-            fb_rx = fb_sign * float(cfg.get("blank_wall_rx", 0.85))
-            fb_dur = blank_wall_timed_duration(rem_deg, eff_dps, cfg)
-            ok2, info2, _ = pulse(fb_rx, fb_dur)
-            if stopped and stopped():
-                return result(False, "stopped by /stop")
-            elec2, di2, why2 = is_electrical_stall(info2, cfg)
-            if elec2 or (not ok2 and isinstance(info2, dict) and info2.get("stopped_by_stall")):
-                stalled = True
-                p2 = {"kind": "blank_wall_timed", "rx": fb_rx, "dur": fb_dur, "measured_deg": 0.0,
-                      "method": "electrical_stall", "stopped_by_stall": True}
-                if di2 is not None:
-                    p2["delta_current_a"] = round(di2, 3)
-                pulses.append(p2)
-                log(f"[turn] blank-wall fallback aborted by electrical stall: {why2}")
-                return result(False, f"stalled: {why2}")
-            if not ok2:
-                return result(False, "pulse refused: " + str(info2.get("reason") or info2))
-            fb_deg = fb_sign * fb_dur * eff_dps
-            total += fb_deg
-            p2 = {"kind": "blank_wall_timed", "rx": fb_rx, "dur": fb_dur,
-                  "measured_deg": round(fb_deg, 1), "estimated_deg": round(fb_deg, 1),
-                  "method": "blank_wall_timed", "blank_wall": True, "blank_wall_trigger": trigger}
-            if di2 is not None:
-                p2["delta_current_a"] = round(di2, 3)
-            pulses.append(p2)
-            log(f"[turn] {log_prefix} ({trigger}): timed fallback rx={fb_rx:+.2f} {fb_dur:.2f}s -> est {fb_deg:+.1f} deg")
-        else:
-            log(f"[turn] {log_prefix} ({trigger}): pulse already covered target (est total {total:+.1f} deg)")
+    def blank_wall_step(rem_deg, trigger, log_prefix="blank wall"):
+        """Execute ONE clean <=0.30s on-the-spot chunk (rx=+-1.0) past a blank wall, then re-sample vision
+        so closed-loop vision immediately resumes as soon as EBO turns away from the white wall.
+        Returns (res_or_None, texture_recovered: bool)."""
+        nonlocal total, uncertain, stalled, blank_wall_fallback, turn_method, ref, ref_id, ref_sec, ref_dmeta
         uncertain = True
         blank_wall_fallback = True
         turn_method = "blank_wall_timed"
-        return result(True, "blank_wall_timed_fallback")
+        if abs(rem_deg) <= tol:
+            log(f"[turn] {log_prefix} ({trigger}): target covered (est total {total:+.1f} deg)")
+            return result(True, "blank_wall_timed_fallback"), False
+        fb_sign = 1 if rem_deg > 0 else -1
+        fb_rx = fb_sign * float(cfg.get("blank_wall_rx", 1.0))
+        fb_dur = blank_wall_timed_duration(rem_deg, eff_dps, cfg)
+        ok2, info2, t_end2 = pulse(fb_rx, fb_dur)
+        if stopped and stopped():
+            return result(False, "stopped by /stop"), False
+        elec2, di2, why2 = is_electrical_stall(info2, cfg)
+        if elec2 or (not ok2 and isinstance(info2, dict) and info2.get("stopped_by_stall")):
+            stalled = True
+            p2 = {"kind": "blank_wall_timed", "rx": fb_rx, "dur": fb_dur, "measured_deg": 0.0,
+                  "method": "electrical_stall", "stopped_by_stall": True}
+            if di2 is not None:
+                p2["delta_current_a"] = round(di2, 3)
+            pulses.append(p2)
+            log(f"[turn] blank-wall chunk aborted by electrical stall: {why2}")
+            return result(False, f"stalled: {why2}"), False
+        if not ok2:
+            return result(False, "pulse refused: " + str(info2.get("reason") or info2)), False
+        fb_deg = fb_sign * fb_dur * eff_dps
+        total += fb_deg
+        p2 = {"kind": "blank_wall_timed", "rx": fb_rx, "dur": fb_dur,
+              "measured_deg": round(fb_deg, 1), "estimated_deg": round(fb_deg, 1),
+              "method": "blank_wall_timed", "blank_wall": True, "blank_wall_trigger": trigger}
+        if di2 is not None:
+            p2["delta_current_a"] = round(di2, 3)
+        pulses.append(p2)
+        log(f"[turn] {log_prefix} ({trigger}): chunk rx={fb_rx:+.2f} {fb_dur:.2f}s -> est {fb_deg:+.1f} deg (total {total:+.1f})")
+        if abs(target - total) <= tol:
+            return result(True, "blank_wall_timed_fallback"), False
+        # Re-check vision after this chunk: if EBO rotated away from the blank wall, resume vision closed-loop!
+        st_after = vision.still(t_end2 + float(cfg.get("settle_min_s", 0.35)), 2.0,
+                                cfg["start_still_s"], cfg["start_still_n"])
+        if st_after.get("ok"):
+            ref = st_after
+            ref_id = st_after["id"]
+            ref_sec, ref_dmeta = read_depth()
+            still_bw, _ = detect_blank_wall(m=None, st=st_after, ref=ref, depth_meta=ref_dmeta, cfg=cfg)
+            if not still_bw:
+                log(f"[turn] texture recovered after blank-wall chunk (std_luma={st_after.get('std_luma')}); resuming vision closed-loop")
+                return None, True
+        else:
+            pause_s = float(cfg.get("blank_wall_pause_s", 0.15))
+            if pause_s > 0:
+                time.sleep(pause_s)
+        return None, False
+
+    def finish_blank_wall(rem_deg, trigger, log_prefix="blank wall"):
+        """Run <=0.30s blank-wall chunks until target covered OR vision texture returns."""
+        for _ in range(max(1, max_pulses - len(pulses) + 2)):
+            res_bw, recovered = blank_wall_step(target - total, trigger, log_prefix=log_prefix)
+            if res_bw is not None:
+                return res_bw
+            if recovered:
+                return None
+        return result(abs(target - total) <= tol, "blank_wall_timed_fallback")
 
     start_sec, start_dmeta = read_depth()
     ref_sec, ref_dmeta = start_sec, start_dmeta
 
-    # Pre-pulse blank-wall check: close featureless wall reported before even wasting a vision settle
+    # Pre-pulse blank-wall check: step off blank wall in <=0.30s chunks, re-engaging vision as soon as texture appears
     pre_bw, pre_bw_why = detect_blank_wall(m=None, st=None, ref=ref, depth_meta=start_dmeta, cfg=cfg)
     if pre_bw:
         if stopped and stopped():
             return result(False, "stopped by /stop")
-        return finish_blank_wall(target - total, pre_bw_why, log_prefix="pre-pulse blank wall")
+        res_pre = finish_blank_wall(target - total, pre_bw_why, log_prefix="pre-pulse blank wall")
+        if res_pre is not None:
+            return res_pre
 
     for n in range(max_pulses):
         if stopped and stopped():
@@ -561,8 +651,10 @@ def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=
         m_raw = m
         method = "strip_ncc"
         if not m.get("ok"):
-            # If the un-registered frame itself is featureless blank wall, avoid wasting chain/late retries
-            bw_fail, bw_fail_why = detect_blank_wall(m=m_raw, st=st, ref=ref, depth_meta=ref_dmeta, cfg=cfg)
+            # If the un-registered frame itself is featureless blank wall (and not just clipped by >73 deg turn),
+            # avoid wasting chain/late retries; otherwise try chaining intermediate frames first.
+            bw_fail, bw_fail_why = ((False, None) if m_raw.get("clipped")
+                                    else detect_blank_wall(m=m_raw, st=st, ref=ref, depth_meta=ref_dmeta, cfg=cfg))
             if bw_fail:
                 spin_ok = (bool(st.get("moved"))
                            or (delta_i is not None and delta_i >= float(cfg.get("motor_spin_min_delta_a", 0.05)))
@@ -577,7 +669,12 @@ def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=
                     p["delta_current_a"] = round(delta_i, 3)
                 pulses.append(p)
                 total += est_pulse
-                return finish_blank_wall(target - total, bw_fail_why)
+                ref = st
+                ref_id = st["id"]
+                res_bw = finish_blank_wall(target - total, bw_fail_why)
+                if res_bw is not None:
+                    return res_bw
+                continue
             c = vision.chain(ref_id, st["id"], t_start, st["t"])
             if c.get("ok"):
                 m, method = c, "chain"
@@ -626,8 +723,13 @@ def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=
                 p["estimated_deg"] = round(est_pulse, 1)
                 pulses.append(p)
                 total += est_pulse
+                ref = st
+                ref_id = st["id"]
                 log(f"[turn] pulse {n + 1}: blank wall detected ({bw_why}), est pulse {est_pulse:+.1f} deg")
-                return finish_blank_wall(target - total, bw_why)
+                res_bw = finish_blank_wall(target - total, bw_why)
+                if res_bw is not None:
+                    return res_bw
+                continue
         pulses.append(p)
         lat = (f" lat {st['latency_s']:.2f}s" if st.get("latency_s") is not None else " no motion") \
             if "moved" in st else ""

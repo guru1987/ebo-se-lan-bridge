@@ -190,10 +190,15 @@ def yaw_between(before, after, valid, max_shift=MAX_SHIFT):
     second = float(scores[far].max()) if far.any() else -1.0
     deg = (k + sub) / PPD
     overlap = cols[i] / PPD
-    ok = best >= MIN_NCC and best - second >= MIN_MARGIN and overlap >= MIN_OVERLAP
+    max_reliable_deg = (AZ[1] - AZ[0]) - MIN_OVERLAP - 5.0
+    clipped = abs(deg) >= max_reliable_deg
+    ok = (not clipped) and best >= MIN_NCC and best - second >= MIN_MARGIN and overlap >= MIN_OVERLAP
     deg = deg * YAW_SCALE   # live closure 2026-10-04: 4x90 read 356 deg for a real ~342.5 -> ~0.962
-    return {"ok": bool(ok), "deg": round(deg, 2), "ncc": round(best, 3), "margin": round(best - second, 3),
-            "overlap_deg": round(overlap, 1), "dy_px": best_dy, "std_luma": std_luma, "method": "strip_ncc"}
+    out = {"ok": bool(ok), "deg": round(deg, 2), "ncc": round(best, 3), "margin": round(best - second, 3),
+           "overlap_deg": round(overlap, 1), "dy_px": best_dy, "std_luma": std_luma, "method": "strip_ncc"}
+    if clipped:
+        out["clipped"] = True
+    return out
 
 
 # ---------------------------------------------------------------- live frames
@@ -224,7 +229,7 @@ class FrameSource:
                 self.err = (self.proc.stderr.read() or b"").decode(errors="replace")[-200:]
                 return
             g = np.frombuffer(buf, np.uint8).reshape(self.h, self.w)
-            if g.std() < 1.5:         # grey frames before the first keyframe
+            if g.std() < 0.25 and 120.0 <= float(g.mean()) <= 136.0:   # solid grey-128 frames before first keyframe
                 continue
             with self.lock:
                 self.frames.append((time.monotonic(), g))

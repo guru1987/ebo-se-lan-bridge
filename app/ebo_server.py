@@ -3274,10 +3274,17 @@ def turn(t: Turn, request: Request):
         return {"ok": False, "reason": "another turn is running"}
     calib_tok = None
     try:
-        if not _turn_video_on():
-            return {"ok": False, "reason": "robot video is not running"}
         stop0 = _stop_count
         cfg = _turn_config()
+        if not _turn_video_on():
+            res = ebo_turn.run_timed_turn(t.deg, t.tol, _turn_pulse, cfg=cfg,
+                                          log=lambda m: print(m, flush=True),
+                                          stopped=lambda: _stop_count != stop0,
+                                          method="camera_unavailable_timed")
+            print("[turn] " + json.dumps({k: res.get(k) for k in
+                  ("ok", "target_deg", "turned_deg", "error_deg", "uncertain", "blank_wall_fallback", "method", "reason")}),
+                  flush=True)
+            return with_dockwatch_notice(res)
         if getattr(bridge, "connected", False) and abs(float(t.deg)) >= 5.0:
             # arena-tracker heading is CCW-positive; EBO /turn +deg is CW right -> negate cmd_deg
             calib_tok = arena_calib.start_calib(
