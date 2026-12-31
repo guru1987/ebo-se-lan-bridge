@@ -152,9 +152,15 @@ def _ncc_at(fa, va, fb, vb, k, dy=0):
     return (float((x * y).sum()) / den if den > 0 else -1.0), cols
 
 
-def _strip_luma_std(strip, valid):
+def _strip_luma_stats(strip, valid):
     vals = strip[valid]
-    return round(float(vals.std()), 2) if vals.size else 0.0
+    if not vals.size:
+        return 0.0, 0.0
+    return round(float(vals.std()), 2), round(float(vals.mean()), 2)
+
+
+def _strip_luma_std(strip, valid):
+    return _strip_luma_stats(strip, valid)[0]
 
 
 def yaw_between(before, after, valid, max_shift=MAX_SHIFT):
@@ -229,7 +235,10 @@ class FrameSource:
                 self.err = (self.proc.stderr.read() or b"").decode(errors="replace")[-200:]
                 return
             g = np.frombuffer(buf, np.uint8).reshape(self.h, self.w)
-            if g.std() < 0.25 and 120.0 <= float(g.mean()) <= 136.0:   # solid grey-128 frames before first keyframe
+            g_std = float(g.std())
+            g_mean = float(g.mean())
+            if (g_std < 0.25 and 120.0 <= g_mean <= 136.0) or (g_mean < 8.0 and g_std < 4.0):
+                # drop solid grey-128 pre-keyframe buffers AND pitch-black unexposed wake frames
                 continue
             with self.lock:
                 self.frames.append((time.monotonic(), g))
@@ -302,7 +311,8 @@ class Service:
             if hold_s <= 0:
                 for (t0, s0), (t1, s1) in zip(strips, strips[1:]):
                     if self._is_still(s0, s1, v):
-                        return {"ok": True, "id": self._keep(t1, s1), "t": t1, "std_luma": _strip_luma_std(s1, v)}
+                        sl, ml = _strip_luma_stats(s1, v)
+                        return {"ok": True, "id": self._keep(t1, s1), "t": t1, "std_luma": sl, "mean_luma": ml}
             elif strips:
                 run = [strips[-1]]
                 for k in range(len(strips) - 2, -1, -1):
@@ -312,8 +322,9 @@ class Service:
                         break
                 if len(run) >= hold_n and run[-1][0] - run[0][0] >= hold_s:
                     t1, s1 = run[-1]
+                    sl, ml = _strip_luma_stats(s1, v)
                     return {"ok": True, "id": self._keep(t1, s1), "t": t1, "still_s": round(t1 - run[0][0], 3),
-                            "std_luma": _strip_luma_std(s1, v)}
+                            "std_luma": sl, "mean_luma": ml}
             self.sleep(0.05)
         n = len(self._distinct(after)) if self.src else 0
         return {"ok": False, "reason": ("picture not still" if hold_s > 0 else "no still frame") if n
@@ -362,11 +373,12 @@ class Service:
                 t = meta[idx][0]
                 i = self._keep(t, cache[t])
                 tc = info["t_change"]
+                sl, ml = _strip_luma_stats(cache[t], v)
                 return {"ok": True, "id": i, "t": t, "moved": info["moved"],
                         "latency_s": None if tc is None else round(tc - t_start, 3),
                         "latency_end_s": None if tc is None else round(tc - t_end, 3),
                         "settle_s": round(t - t_end, 3), "frames": len(meta),
-                        "std_luma": _strip_luma_std(cache[t], v)}
+                        "std_luma": sl, "mean_luma": ml}
             if state == "timeout" or now > deadline:
                 return {"ok": False, "reason": "picture did not settle" if meta else "no fresh frames",
                         "moved": info["moved"], "frames": len(meta)}

@@ -38,28 +38,32 @@ DEFAULTS = {
     # right 0.20s=+14.7 deg, 0.30s=+50.6 deg; left 0.14s=-5.4 deg, 0.20s=-29.2 deg, 0.30s=-55.8 deg.
     "rx": 1.0,
     # pulse seconds per kind and side; nominal |deg| they usually give (adapted during a run)
-    "dur": {"blip": {"right": 0.18, "left": 0.15}, "full": {"right": 0.30, "left": 0.30}},
-    "nominal": {"blip": {"right": 15.0, "left": 16.0}, "full": {"right": 50.0, "left": 56.0}},
-    # Calibrated angular velocity (deg/s) at rx=1.0 in short <=0.32s on-the-spot pulses (2026-12-02:
-    # 0.30s -> +50.6 deg right [3.1mm drift], -55.8 deg left [4.4mm drift]). Capping each pulse at <=0.32s
-    # keeps every pulse inside strip_ncc's high-overlap sweet spot (<=~55 deg, never hitting the 78 deg cliff)
-    # and avoids the 70-80mm lateral drift seen on long continuous spins.
-    "deg_per_s": 165.0,
+    # Calibrated live 2026-12-31 on laminate (control-speed=14, rx=+-1.0, Frank camera + strip_ncc):
+    #   0.15s -> 7.9R / 8.5L, 0.20s -> 36.1R / 39.1L, 0.25s -> 71.8R / 69.0L  (<4mm shift!).
+    # Exact deadtime + slope model: deg(t) ~= 600 * (t - 0.137). Capping every pulse <= 0.23s (~55 deg)
+    # keeps EVERY pulse cleanly inside strip_ncc's high-overlap zone (never hitting the 73-78 deg cliff).
+    "dur": {"blip": {"right": 0.14, "left": 0.14}, "full": {"right": 0.22, "left": 0.22}},
+    "nominal": {"blip": {"right": 10.0, "left": 10.5}, "full": {"right": 50.0, "left": 51.0}},
+    "deg_per_s": 225.0,
+    "pulse_dead_s": 0.137,
+    "pulse_slope_dps": 600.0,
     "adaptive_pulse": True,
-    "adaptive_min_dur": 0.15,
-    "adaptive_max_dur": 0.32,
-    "adaptive_min_rem_deg": 25.0,
-    # Blank-wall detection & chunked calibrated timed fallback (rx=1.0, <=0.30s chunks so EBO spins on
-    # the spot with <4mm drift and re-engages vision closed-loop as soon as it turns away from the wall)
+    "adaptive_min_dur": 0.145,
+    "adaptive_max_dur": 0.23,
+    "adaptive_min_rem_deg": 18.0,
+    # Blank-wall detection & chunked calibrated timed fallback (rx=1.0, <=0.22s chunks = ~50 deg on-the-spot,
+    # waiting for full stream latency before re-checking vision so motion never leaks into the next pulse)
     "blank_wall_ncc": 0.96,
     "blank_wall_std_luma": 14.0,
     "blank_wall_high_texture_std": 22.0,
     "blank_wall_free_m": 0.25,
     "blank_wall_rx": 1.0,
-    "blank_wall_min_dur": 0.15,
-    "blank_wall_chunk_dur": 0.30,
-    "blank_wall_max_dur": 0.32,
-    "blank_wall_pause_s": 0.15,
+    "blank_wall_min_dur": 0.145,
+    "blank_wall_chunk_dur": 0.22,
+    "blank_wall_max_dur": 0.23,
+    "blank_wall_pause_s": 0.20,
+    "blank_wall_settle_s": 2.0,
+    "wake_exposure_wait_s": 1.5,
     # Electrical stall awareness: distinguish real physical wheel jam (high ΔI) from blank wall
     "stall_delta_a": 0.35,
     "motor_spin_min_delta_a": 0.05,
@@ -68,8 +72,8 @@ DEFAULTS = {
     "full_min_frac": 0.8,       # use a full pulse when remaining >= 0.8 x the side's nominal full turn
     "blip_step": 0.02,          # a lost blip (< lost_deg) lengthens that side's blip by this much,
                                 # a blip that became a full turn shortens it by this much
-    "blip_max": 0.26,
-    "blip_min_dur": 0.12,       # allow shortening down to 0.12 s when battery is high / floor is slick
+    "blip_max": 0.22,
+    "blip_min_dur": 0.11,       # allow shortening down to 0.11 s to prevent 35-deg coin-flip reversals
     "lost_deg": 2.0,
     "stall_pulses": {"full": 2, "blip": 3},   # consecutive <lost_deg pulses -> abort immediately ("stalled")
     "max_flips": 2,             # max left/right overshoot reversals before stopping oscillation
@@ -132,32 +136,43 @@ def load_config(path=None):
     return cfg
 
 
-def adaptive_pulse_duration(rem_deg, deg_per_s, cfg=None):
-    """Adaptive pulse duration (s) clamped safely to [adaptive_min_dur, adaptive_max_dur] ([0.15, 0.32] s)
-    so each pulse stays inside vision strip overlap (<=~55 deg) with minimal lateral drift."""
+def _pulse_est_deg(dur, slope_dps=None, cfg=None):
+    """Calibrated angle (deg) produced by an rx=+-1.0 pulse of duration `dur` s using the live
+    deadtime+slope model: deg = max(4.0, (dur - dead_s) * slope_dps)."""
     cfg = cfg or DEFAULTS
-    rate = max(40.0, min(300.0, float(deg_per_s or cfg.get("deg_per_s", 165.0))))
-    lo = float(cfg.get("adaptive_min_dur", 0.15))
-    hi = float(cfg.get("adaptive_max_dur", 0.32))
-    return round(max(lo, min(hi, abs(float(rem_deg)) / rate)), 3)
+    dead = float(cfg.get("pulse_dead_s", 0.137))
+    slope = max(250.0, min(900.0, float(slope_dps or cfg.get("pulse_slope_dps", 600.0))))
+    return max(4.0, (float(dur) - dead) * slope)
 
 
-def blank_wall_timed_duration(rem_deg, deg_per_s, cfg=None):
+def adaptive_pulse_duration(rem_deg, slope_dps, cfg=None):
+    """Adaptive pulse duration (s) using deadtime+slope model, clamped safely to [0.145, 0.23] s
+    so every single pulse turns <=~55 deg inside vision overlap with <4mm drift."""
+    cfg = cfg or DEFAULTS
+    dead = float(cfg.get("pulse_dead_s", 0.137))
+    slope = max(250.0, min(900.0, float(slope_dps or cfg.get("pulse_slope_dps", 600.0))))
+    lo = float(cfg.get("adaptive_min_dur", 0.145))
+    hi = float(cfg.get("adaptive_max_dur", 0.23))
+    return round(max(lo, min(hi, dead + abs(float(rem_deg)) / slope)), 3)
+
+
+def blank_wall_timed_duration(rem_deg, slope_dps, cfg=None):
     """Single blank-wall timed chunk duration (s) clamped to [blank_wall_min_dur, blank_wall_chunk_dur]."""
     cfg = cfg or DEFAULTS
-    rate = max(40.0, min(300.0, float(deg_per_s or cfg.get("deg_per_s", 165.0))))
-    lo = float(cfg.get("blank_wall_min_dur", 0.15))
-    hi = float(cfg.get("blank_wall_chunk_dur", cfg.get("blank_wall_max_dur", 0.30)))
-    return round(max(lo, min(hi, abs(float(rem_deg)) / rate)), 3)
+    dead = float(cfg.get("pulse_dead_s", 0.137))
+    slope = max(250.0, min(900.0, float(slope_dps or cfg.get("pulse_slope_dps", 600.0))))
+    lo = float(cfg.get("blank_wall_min_dur", 0.145))
+    hi = float(cfg.get("blank_wall_chunk_dur", cfg.get("blank_wall_max_dur", 0.22)))
+    return round(max(lo, min(hi, dead + abs(float(rem_deg)) / slope)), 3)
 
 
 def run_timed_turn(target, tol, pulse, cfg=None, log=print, stopped=None, method="camera_unavailable_timed"):
-    """Pure chunked timed fallback (rx=+-1.0, <=0.30s on-the-spot chunks) when camera/vision is unavailable.
+    """Pure chunked timed fallback (rx=+-1.0, <=0.22s on-the-spot chunks) when camera/vision is unavailable.
     Never blocks an in-place turn just because the camera is covered or offline."""
     cfg = cfg or load_config()
-    eff_dps = max(40.0, min(300.0, float(cfg.get("deg_per_s", 165.0))))
+    eff_slope = max(250.0, min(900.0, float(cfg.get("pulse_slope_dps", 600.0))))
     rx_mag = float(cfg.get("blank_wall_rx", 1.0))
-    pause_s = float(cfg.get("blank_wall_pause_s", 0.15))
+    pause_s = float(cfg.get("blank_wall_pause_s", 0.20))
     pulses, total, stalled = [], 0.0, False
     for _ in range(12):
         if stopped and stopped():
@@ -168,7 +183,7 @@ def run_timed_turn(target, tol, pulse, cfg=None, log=print, stopped=None, method
         if abs(rem) <= tol:
             break
         sign = 1 if rem > 0 else -1
-        dur = blank_wall_timed_duration(rem, eff_dps, cfg)
+        dur = blank_wall_timed_duration(rem, eff_slope, cfg)
         ok2, info2, _ = pulse(sign * rx_mag, dur)
         elec2, di2, why2 = is_electrical_stall(info2, cfg)
         if elec2 or (not ok2 and isinstance(info2, dict) and info2.get("stopped_by_stall")):
@@ -186,7 +201,7 @@ def run_timed_turn(target, tol, pulse, cfg=None, log=print, stopped=None, method
             return {"ok": False, "target_deg": target, "turned_deg": round(total, 1),
                     "error_deg": round(total - target, 1), "tol_deg": tol, "pulses": pulses,
                     "uncertain": True, "method": method, "reason": "pulse refused: " + str(info2.get("reason") or info2)}
-        est = sign * dur * eff_dps
+        est = sign * _pulse_est_deg(dur, eff_slope, cfg)
         total += est
         p2 = {"kind": "blank_wall_timed", "rx": sign * rx_mag, "dur": dur,
               "measured_deg": round(est, 1), "estimated_deg": round(est, 1), "method": method}
@@ -431,7 +446,7 @@ def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=
     nom = json.loads(json.dumps(cfg["nominal"]))
     bmin = dict(cfg["blip_min"])
     dur = json.loads(json.dumps(cfg["dur"]))
-    eff_dps = max(40.0, min(300.0, float(cfg.get("deg_per_s", 125.0))))
+    eff_slope = max(250.0, min(900.0, float(cfg.get("pulse_slope_dps", 600.0))))
     pulses, total, uncertain = [], 0.0, False
     prev_side, flips, consec_lost = None, 0, 0
     stalled = False
@@ -455,6 +470,23 @@ def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=
         log(f"[turn] no initial vision frame ({ref.get('reason')}); falling back to chunked timed turn")
         return run_timed_turn(target, tol, pulse, cfg=cfg, log=log, stopped=stopped,
                               method="camera_unavailable_timed")
+    # Cold-wake guard: right after waking video from idle, the first 0.5-1.5 s can be dark/unexposed
+    # (std_luma < 14). Wait briefly for auto-exposure to settle before ever declaring a blank wall!
+    ref_std = _extract_std_luma(ref)
+    wake_wait = float(cfg.get("wake_exposure_wait_s", 1.5))
+    if ref_std is not None and ref_std < float(cfg.get("blank_wall_std_luma", 14.0)) and wake_wait > 0:
+        t_exp = time.monotonic() + wake_wait
+        while time.monotonic() < t_exp:
+            if stopped and stopped():
+                return result(False, "stopped by /stop")
+            time.sleep(0.35)
+            ref2 = vision.still(time.monotonic() - 0.1, 1.0, cfg["start_still_s"], cfg["start_still_n"])
+            if ref2.get("ok"):
+                ref = ref2
+                s2 = _extract_std_luma(ref2)
+                if s2 is not None and s2 >= float(cfg.get("blank_wall_std_luma", 14.0)):
+                    log(f"[turn] camera exposure settled (std_luma {ref_std:.1f} -> {s2:.1f})")
+                    break
     ref_id = start_id = ref["id"]
 
     if abs(target) <= tol:
@@ -498,7 +530,8 @@ def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=
             return result(True, "blank_wall_timed_fallback"), False
         fb_sign = 1 if rem_deg > 0 else -1
         fb_rx = fb_sign * float(cfg.get("blank_wall_rx", 1.0))
-        fb_dur = blank_wall_timed_duration(rem_deg, eff_dps, cfg)
+        fb_dur = blank_wall_timed_duration(rem_deg, eff_slope, cfg)
+        t_start2 = time.monotonic()
         ok2, info2, t_end2 = pulse(fb_rx, fb_dur)
         if stopped and stopped():
             return result(False, "stopped by /stop"), False
@@ -514,7 +547,7 @@ def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=
             return result(False, f"stalled: {why2}"), False
         if not ok2:
             return result(False, "pulse refused: " + str(info2.get("reason") or info2)), False
-        fb_deg = fb_sign * fb_dur * eff_dps
+        fb_deg = fb_sign * _pulse_est_deg(fb_dur, eff_slope, cfg)
         total += fb_deg
         p2 = {"kind": "blank_wall_timed", "rx": fb_rx, "dur": fb_dur,
               "measured_deg": round(fb_deg, 1), "estimated_deg": round(fb_deg, 1),
@@ -525,9 +558,11 @@ def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=
         log(f"[turn] {log_prefix} ({trigger}): chunk rx={fb_rx:+.2f} {fb_dur:.2f}s -> est {fb_deg:+.1f} deg (total {total:+.1f})")
         if abs(target - total) <= tol:
             return result(True, "blank_wall_timed_fallback"), False
-        # Re-check vision after this chunk: if EBO rotated away from the blank wall, resume vision closed-loop!
-        st_after = vision.still(t_end2 + float(cfg.get("settle_min_s", 0.35)), 2.0,
-                                cfg["start_still_s"], cfg["start_still_n"])
+        # Wait past FULL stream latency before capturing the post-chunk frame so leftover motion
+        # from this chunk NEVER leaks into the next vision-measured pulse!
+        lat_wait = max(float(cfg.get("blank_wall_settle_s", 2.0)),
+                       (latency_estimate() or float(cfg.get("lat_unknown_s", 0.9))) + 0.6)
+        st_after = vision.still(t_end2 + lat_wait, 2.5, cfg["start_still_s"], cfg["start_still_n"])
         if st_after.get("ok"):
             ref = st_after
             ref_id = st_after["id"]
@@ -537,7 +572,7 @@ def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=
                 log(f"[turn] texture recovered after blank-wall chunk (std_luma={st_after.get('std_luma')}); resuming vision closed-loop")
                 return None, True
         else:
-            pause_s = float(cfg.get("blank_wall_pause_s", 0.15))
+            pause_s = float(cfg.get("blank_wall_pause_s", 0.20))
             if pause_s > 0:
                 time.sleep(pause_s)
         return None, False
@@ -578,8 +613,8 @@ def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=
                         and abs(rem) >= float(cfg.get("adaptive_min_rem_deg", 25.0)))
         if use_adaptive:
             kind = "full"
-            secs = adaptive_pulse_duration(rem, eff_dps, cfg)
-            expect = secs * eff_dps
+            secs = adaptive_pulse_duration(rem, eff_slope, cfg)
+            expect = _pulse_est_deg(secs, eff_slope, cfg)
         else:
             kind = "full" if abs(rem) >= cfg["full_min_frac"] * nom["full"][side] else "blip"
             expect = nom[kind][side]
@@ -659,7 +694,7 @@ def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=
                 spin_ok = (bool(st.get("moved"))
                            or (delta_i is not None and delta_i >= float(cfg.get("motor_spin_min_delta_a", 0.05)))
                            or (delta_i is None and secs >= float(cfg.get("adaptive_min_dur", 0.15))))
-                est_pulse = (sign * secs * eff_dps) if spin_ok else 0.0
+                est_pulse = (sign * _pulse_est_deg(secs, eff_slope, cfg)) if spin_ok else 0.0
                 p = {"kind": kind, "rx": sign * cfg["rx"], "dur": secs, "measured_deg": 0.0,
                      "estimated_deg": round(est_pulse, 1), "method": "blank_wall_timed",
                      "raw_method": "strip_ncc_failed", "blank_wall": True, "blank_wall_trigger": bw_fail_why}
@@ -715,7 +750,7 @@ def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=
                 spin_ok = (bool(st.get("moved"))
                            or (delta_i is not None and delta_i >= float(cfg.get("motor_spin_min_delta_a", 0.05)))
                            or (delta_i is None and secs >= float(cfg.get("adaptive_min_dur", 0.15))))
-                est_pulse = (sign * secs * eff_dps) if spin_ok else 0.0
+                est_pulse = (sign * _pulse_est_deg(secs, eff_slope, cfg)) if spin_ok else 0.0
                 p["raw_method"] = method
                 p["method"] = "blank_wall_timed"
                 p["blank_wall"] = True
@@ -803,8 +838,9 @@ def run_turn(target, tol, max_pulses, pulse, vision, cfg=None, log=print, depth=
             nom[k2][side] = round(0.5 * nom[k2][side] + 0.5 * mag, 1)
             if k2 == "blip":
                 bmin[side] = min(bmin[side], mag)
-            if secs >= 0.20 and mag >= 10.0:
-                eff_dps = max(50.0, min(260.0, 0.6 * eff_dps + 0.4 * (mag / secs)))
+            if secs > float(cfg.get("pulse_dead_s", 0.137)) + 0.015 and mag >= 10.0:
+                obs_slope = mag / (secs - float(cfg.get("pulse_dead_s", 0.137)))
+                eff_slope = max(250.0, min(900.0, 0.6 * eff_slope + 0.4 * obs_slope))
         if abs(target - total) > tol and (n + 1) < max_pulses:
             ref_sec, ref_dmeta = read_depth()
     rem = target - total
